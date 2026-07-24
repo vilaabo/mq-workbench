@@ -20,6 +20,7 @@ public record ResponderConfig(
     public static final String CORRELATION_MSG_ID = "msgId";
     public static final String CORRELATION_CORR_ID = "corrId";
 
+    @io.javalin.openapi.OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public ResponderConfig normalized() {
         String path = pathTemplate == null || pathTemplate.isBlank() ? "/mq/{operation}" : pathTemplate.trim();
         if (!path.startsWith("/")) path = "/" + path;
@@ -36,6 +37,7 @@ public record ResponderConfig(
     }
 
     /** Бросает IllegalArgumentException с понятным текстом, если конфигурация неполна. */
+    @io.javalin.openapi.OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public void validate() {
         require(name, "name");
         require(requestQueue, "requestQueue");
