@@ -1,18 +1,54 @@
 package me.waldemar;
 
+import io.javalin.openapi.OpenApiDescription;
+import io.javalin.openapi.OpenApiExample;
+import io.javalin.openapi.OpenApiIgnore;
+import io.javalin.openapi.OpenApiRequired;
+
 /**
  * Конфигурация респондера — фонового слушателя, который превращает WireMock в заглушку MQ-интеграции.
  * Null-поля заменяются дефолтами в {@link #normalized()}.
  */
 public record ResponderConfig(
+        @OpenApiRequired
+        @OpenApiDescription("Unique responder name; also its identifier in the /responders URL")
+        @OpenApiExample("orders-stub")
         String name,
+
+        @OpenApiRequired
+        @OpenApiDescription("Queue the responder listens on")
+        @OpenApiExample("APP.REQUEST.Q")
         String requestQueue,
+
+        @OpenApiDescription("Reply queue used when the request carries no MQMD ReplyToQ "
+                + "(or when useRequestReplyToQueue is false)")
+        @OpenApiExample("APP.REPLY.Q")
         String replyQueue,
+
+        @OpenApiRequired
+        @OpenApiDescription("WireMock base URL, scheme and host required")
+        @OpenApiExample("http://localhost:8888")
         String wiremockUrl,
+
+        @OpenApiDescription("Stub path; {operation} is replaced with the operation property value. "
+                + "Default /mq/{operation}")
+        @OpenApiExample("/mq/{operation}")
         String pathTemplate,
+
+        @OpenApiDescription("RFH2 property that selects the stub. Default 'operation'")
+        @OpenApiExample("operation")
         String operationProperty,
+
+        @OpenApiDescription("auto (default; honors the request's MQMD Report flags, like MQReply in IIB/ACE), "
+                + "msgId (reply CorrelId = request MsgId) or corrId (passthrough)")
+        @OpenApiExample("auto")
         String correlation,
+
+        @OpenApiDescription("HTTP timeout for the stub call, 1..120 seconds. Default 10")
+        @OpenApiExample("10")
         Integer wiremockTimeoutSeconds,
+
+        @OpenApiDescription("Prefer the request's MQMD ReplyToQ over replyQueue. Default true")
         Boolean useRequestReplyToQueue
 ) {
 
@@ -20,7 +56,7 @@ public record ResponderConfig(
     public static final String CORRELATION_MSG_ID = "msgId";
     public static final String CORRELATION_CORR_ID = "corrId";
 
-    @io.javalin.openapi.OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
+    @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public ResponderConfig normalized() {
         String path = pathTemplate == null || pathTemplate.isBlank() ? "/mq/{operation}" : pathTemplate.trim();
         if (!path.startsWith("/")) path = "/" + path;
@@ -37,7 +73,7 @@ public record ResponderConfig(
     }
 
     /** Бросает IllegalArgumentException с понятным текстом, если конфигурация неполна. */
-    @io.javalin.openapi.OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
+    @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public void validate() {
         require(name, "name");
         require(requestQueue, "requestQueue");
@@ -47,30 +83,31 @@ public record ResponderConfig(
             String scheme = uri.getScheme();
             if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
                     || uri.getHost() == null) {
-                throw new IllegalArgumentException(
-                        "wiremockUrl должен быть полным http(s)-URL с хостом (например http://wiremock:8080), получено: " + wiremockUrl);
+                throw new IllegalArgumentException("wiremockUrl must be a full http(s) URL with a host "
+                        + "(for example http://wiremock:8080), got: " + wiremockUrl);
             }
         } catch (IllegalArgumentException e) {
             if (e.getMessage() != null && e.getMessage().startsWith("wiremockUrl")) throw e;
-            throw new IllegalArgumentException("wiremockUrl не разбирается как URL: " + wiremockUrl);
+            throw new IllegalArgumentException("wiremockUrl is not a valid URL: " + wiremockUrl);
         }
         if (!CORRELATION_AUTO.equalsIgnoreCase(correlation)
                 && !CORRELATION_MSG_ID.equalsIgnoreCase(correlation)
                 && !CORRELATION_CORR_ID.equalsIgnoreCase(correlation)) {
-            throw new IllegalArgumentException("correlation должен быть auto, msgId или corrId, получено: " + correlation);
+            throw new IllegalArgumentException("correlation must be auto, msgId or corrId, got: " + correlation);
         }
         if (wiremockTimeoutSeconds != null && (wiremockTimeoutSeconds < 1 || wiremockTimeoutSeconds > 120)) {
-            throw new IllegalArgumentException("wiremockTimeoutSeconds должен быть в диапазоне 1..120");
+            throw new IllegalArgumentException("wiremockTimeoutSeconds must be between 1 and 120, got: "
+                    + wiremockTimeoutSeconds);
         }
         if ((replyQueue == null || replyQueue.isBlank()) && Boolean.FALSE.equals(useRequestReplyToQueue)) {
-            throw new IllegalArgumentException(
-                    "Нужен replyQueue либо useRequestReplyToQueue=true (брать очередь ответа из MQMD ReplyToQ запроса)");
+            throw new IllegalArgumentException("Set replyQueue, or leave useRequestReplyToQueue at true so the "
+                    + "reply queue can be taken from the request's MQMD ReplyToQ");
         }
     }
 
     private static void require(String v, String field) {
         if (v == null || v.isBlank()) {
-            throw new IllegalArgumentException("Не задано обязательное поле респондера: " + field);
+            throw new IllegalArgumentException("Missing required responder field: " + field);
         }
     }
 }

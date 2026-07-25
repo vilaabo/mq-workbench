@@ -54,24 +54,6 @@ public class Responder implements Runnable {
 
     public enum State { STARTING, RUNNING, RECONNECTING, STOPPED }
 
-    public record Status(
-            String name,
-            String requestQueue,
-            String replyQueue,
-            String wiremockUrl,
-            String pathTemplate,
-            String operationProperty,
-            String correlation,
-            boolean useRequestReplyToQueue,
-            String state,
-            long received,
-            long replied,
-            long silenced,
-            long errors,
-            String lastError,
-            String lastActivityAt,
-            String startedAt) {}
-
     private final ResponderConfig cfg;
     private final MqConnectionFactory mqFactory;
     private final HttpClient http;
@@ -120,8 +102,8 @@ public class Responder implements Runnable {
         return !thread.isAlive();
     }
 
-    public Status status() {
-        return new Status(cfg.name(), cfg.requestQueue(), cfg.replyQueue(), cfg.wiremockUrl(),
+    public ResponderStatus status() {
+        return new ResponderStatus(cfg.name(), cfg.requestQueue(), cfg.replyQueue(), cfg.wiremockUrl(),
                 cfg.pathTemplate(), cfg.operationProperty(), cfg.correlation(), cfg.useRequestReplyToQueue(),
                 state.name(), received.get(), replied.get(), silenced.get(), errors.get(),
                 lastError, lastActivityAt, startedAt);
@@ -139,7 +121,7 @@ public class Responder implements Runnable {
                         MQConstants.MQOO_INPUT_AS_Q_DEF | MQConstants.MQOO_FAIL_IF_QUIESCING);
                 state = State.RUNNING;
                 backoffMs = 1_000;
-                log.info("[{}] слушаю {} -> {}", cfg.name(), cfg.requestQueue(), cfg.wiremockUrl());
+                log.info("[{}] listening on {} -> {}", cfg.name(), cfg.requestQueue(), cfg.wiremockUrl());
 
                 while (!stopRequested) {
                     MQGetMessageOptions gmo = new MQGetMessageOptions();
@@ -164,10 +146,10 @@ public class Responder implements Runnable {
                         errors.incrementAndGet();
                         lastError = e.toString();
                         if (stopRequested) {
-                            log.warn("[{}] остановлен в момент обработки — сообщение msgId={} уже забрано из очереди и потеряно",
+                            log.warn("[{}] stopped mid-processing — message msgId={} was already taken off the queue and is lost",
                                     cfg.name(), Messages.hex(msg.messageId));
                         } else {
-                            log.warn("[{}] сообщение не обработано: {}", cfg.name(), e.toString());
+                            log.warn("[{}] message not processed: {}", cfg.name(), e.toString());
                         }
                     }
                 }
@@ -176,7 +158,7 @@ public class Responder implements Runnable {
                     errors.incrementAndGet();
                     lastError = e.toString();
                     state = State.RECONNECTING;
-                    log.warn("[{}] соединение потеряно, повтор через {} мс: {}", cfg.name(), backoffMs, e.toString());
+                    log.warn("[{}] connection lost, retrying in {} ms: {}", cfg.name(), backoffMs, e.toString());
                     sleepQuietly(backoffMs);
                     backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
                 }
@@ -186,7 +168,7 @@ public class Responder implements Runnable {
             }
         }
         state = State.STOPPED;
-        log.info("[{}] остановлен", cfg.name());
+        log.info("[{}] stopped", cfg.name());
     }
 
     private void handle(MQQueueManager qMgr, MQMessage rawRequest) throws Exception {
@@ -198,12 +180,12 @@ public class Responder implements Runnable {
         if (resp.statusCode() == 204) {
             // стаб сознательно молчит — сценарий «система не ответила»
             silenced.incrementAndGet();
-            log.info("[{}] operation={}: стаб вернул 204, ответ не отправляется", cfg.name(), operation);
+            log.info("[{}] operation={}: stub answered 204, staying silent", cfg.name(), operation);
             return;
         }
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IllegalStateException("WireMock вернул HTTP " + resp.statusCode()
-                    + " для operation=" + operation + " (нет подходящего стаба?)");
+            throw new IllegalStateException("WireMock returned HTTP " + resp.statusCode()
+                    + " for operation=" + operation + " (no matching stub?)");
         }
 
         String replyQueueName;
@@ -217,7 +199,7 @@ public class Responder implements Runnable {
             replyQueueName = cfg.replyQueue();
         }
         if (replyQueueName == null || replyQueueName.isBlank()) {
-            throw new IllegalStateException("Некуда отвечать: MQMD ReplyToQ запроса пуст и replyQueue у респондера не задан");
+            throw new IllegalStateException("Nowhere to reply: the request has no MQMD ReplyToQ and the responder has no replyQueue");
         }
 
         MQMessage reply = buildReply(request, resp);
@@ -233,7 +215,7 @@ public class Responder implements Runnable {
             closeQuietly(out);
         }
         replied.incrementAndGet();
-        log.info("[{}] operation={}: ответ {} -> {} (corrId={})", cfg.name(), operation,
+        log.info("[{}] operation={}: replied {} -> {} (corrId={})", cfg.name(), operation,
                 cfg.requestQueue(), replyQueueName, Messages.hex(reply.correlationId));
     }
 

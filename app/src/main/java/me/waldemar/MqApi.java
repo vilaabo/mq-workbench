@@ -2,6 +2,7 @@ package me.waldemar;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.json.JsonWriteFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -25,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -38,12 +40,22 @@ public class MqApi {
 
     private static final Logger log = LoggerFactory.getLogger(MqApi.class);
 
+    /** Версия в OpenAPI-спеке и /health; держать в согласии с релизным тегом. */
+    static final String API_VERSION = "1.3.0";
+
     private static final int DEFAULT_BROWSE_LIMIT = 200;
     private static final int MAX_BROWSE_LIMIT = 1_000;
     private static final int PREVIEW_CHARS = 2_000;
     private static final int DEFAULT_RPC_TIMEOUT_SECONDS = 30;
     private static final int MAX_RPC_TIMEOUT_SECONDS = 300;
+    private static final int MAX_ID_HEX_CHARS = 48;
+    private static final int MAX_FORMAT_CHARS = 8;
+    /** Запас к лимиту заголовков ответа: свыше него свойства деградируют предсказуемо. */
+    private static final int PROPERTY_HEADER_BUDGET = 6 * 1024;
+    private static final int RESPONSE_HEADER_SIZE = 32 * 1024;
+
     private static final String USR_HEADER_PREFIX = "X-MQ-Usr-";
+    private static final String PROP_HEADER_PREFIX = "X-MQ-Prop-";
     private static final String PROPERTIES_HEADER = "X-MQ-Properties";
 
     /** JSON для значений HTTP-заголовков: только ASCII, не-ASCII символы экранируются \\uXXXX. */
@@ -66,10 +78,10 @@ public class MqApi {
             cfg = AppConfig.load(args);
         } catch (IllegalArgumentException e) {
             System.err.println(e.getMessage());
-            System.err.println("Использование: --host=... --port=... --channel=... --qmgr=... "
-                    + "[--user=... --password=... --api-port=8080]");
-            System.err.println("Те же параметры читаются из переменных окружения MQ_HOST/MQ_PORT/MQ_CHANNEL/"
-                    + "MQ_QMGR/MQ_USER/MQ_PASSWORD/API_PORT и файла .env в текущей директории.");
+            System.err.println("Usage: --host=... --port=... --channel=... --qmgr=... "
+                    + "[--user=... --password=... --api-port=8080 --responders=file.json]");
+            System.err.println("The same settings are read from MQ_HOST/MQ_PORT/MQ_CHANNEL/MQ_QMGR/MQ_USER/"
+                    + "MQ_PASSWORD/API_PORT/RESPONDERS_FILE and from a .env file in the working directory.");
             System.exit(2);
             return;
         }
@@ -81,21 +93,32 @@ public class MqApi {
         Javalin app = Javalin.create(config -> {
             config.showJavalinBanner = false;
             config.useVirtualThreads = true; // RPC блокирует поток до 300 с — Loom делает это дешёвым
+            // без этого /queues/{q}/messages/ (пустой messageId) матчится на коллекцию,
+            // и DELETE с оборванным id очистил бы всю очередь вместо 404
+            config.router.ignoreTrailingSlashes = false;
             config.http.maxRequestSize = 32L * 1024 * 1024;
+            config.jetty.modifyHttpConfiguration(http -> http.setResponseHeaderSize(RESPONSE_HEADER_SIZE));
             config.jsonMapper(new JavalinJackson().updateMapper(m -> m
                     .enable(SerializationFeature.INDENT_OUTPUT)
                     // лишние поля в теле (например, скопированный вывод GET /responders) не должны ронять запрос
-                    .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)));
+                    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)));
             config.registerPlugin(new OpenApiPlugin(openApi -> openApi
                     .withDocumentationPath("/openapi.json")
                     .withDefinitionConfiguration((version, definition) -> definition
                             .withInfo(info -> {
                                 info.setTitle("mq-workbench");
-                                info.setVersion("1.2.0");
-                                info.setDescription("HTTP workbench for IBM MQ queues: browse, put, get, purge "
-                                        + "and synchronous request-reply. Message body = HTTP body, "
-                                        + "MQMD/RFH2 metadata = X-MQ-* headers.");
-                            }))));
+                                info.setVersion(API_VERSION);
+                                info.setDescription("HTTP workbench for IBM MQ queues: browse, put, get, purge, "
+                                        + "synchronous request-reply and WireMock-backed integration stubs.\n\n"
+                                        + "Message body = HTTP body; MQMD and RFH2 metadata = `X-MQ-*` headers.\n\n"
+                                        + "**No authentication.** Every queue the configured MQ user can reach is "
+                                        + "exposed, including destructive operations. Bind to a trusted network only.");
+                                info.withLicense(license -> {
+                                    license.setName("MIT");
+                                    license.setIdentifier("MIT");
+                                });
+                            })
+                            .withServer(server -> server.setUrl("http://localhost:" + cfg.apiPort())))));
             config.registerPlugin(new SwaggerPlugin(swagger -> {
                 swagger.setDocumentationPath("/openapi.json");
                 swagger.setUiPath("/swagger");
@@ -118,6 +141,11 @@ public class MqApi {
         app.exception(ResponderManager.Conflict.class, (e, ctx) -> {
             ctx.status(HttpStatus.CONFLICT);
             ctx.json(new ErrorResponse("Conflict", e.getMessage(), null, null, null));
+        });
+
+        app.exception(MqService.CursorNotFound.class, (e, ctx) -> {
+            ctx.status(HttpStatus.NOT_FOUND);
+            ctx.json(new ErrorResponse("Not found", e.getMessage(), null, null, null));
         });
 
         app.exception(IllegalArgumentException.class, (e, ctx) -> {
@@ -144,7 +172,7 @@ public class MqApi {
         });
 
         app.exception(Exception.class, (e, ctx) -> {
-            log.error("Необработанная ошибка на {} {}", ctx.method(), ctx.path(), e);
+            log.error("Unhandled error on {} {}", ctx.method(), ctx.path(), e);
             ctx.status(HttpStatus.INTERNAL_SERVER_ERROR);
             ctx.json(new ErrorResponse("Internal error", e.toString(), null, null, null));
         });
@@ -158,18 +186,10 @@ public class MqApi {
 
         bootstrapResponders(cfg, responderManager);
 
-        log.info("MQ HTTP API: {} @ {}:{} (канал {}), API-порт {}",
-                cfg.qmgr(), cfg.host(), cfg.port(), cfg.channel(), cfg.apiPort());
-        log.info("  Swagger UI: http://localhost:{}/swagger (спека: /openapi.json)", cfg.apiPort());
-        log.info("  GET    /health");
-        log.info("  GET    /queues/{{queue}}                     — атрибуты очереди (глубина и т.д.)");
-        log.info("  GET    /queues/{{queue}}/messages?limit=200  — browse без удаления");
-        log.info("  POST   /queues/{{queue}}/messages            — положить сообщение (X-MQ-* заголовки)");
-        log.info("  GET    /queues/{{queue}}/messages/{{msgId}}  — одно сообщение (browse)");
-        log.info("  DELETE /queues/{{queue}}/messages/{{msgId}}  — забрать одно сообщение (destructive)");
-        log.info("  DELETE /queues/{{queue}}/messages            — очистить очередь");
-        log.info("  POST   /rpc?requestQueue=A&replyQueue=B      — запрос-ответ одним вызовом");
-        log.info("  POST/GET/DELETE /responders                  — WireMock-респондеры (заглушки интеграций)");
+        log.info("mq-workbench {} — {} at {}:{} (channel {}), API port {}",
+                API_VERSION, cfg.qmgr(), cfg.host(), cfg.port(), cfg.channel(), cfg.apiPort());
+        log.info("  Swagger UI: http://localhost:{}/swagger (spec: /openapi.json)", cfg.apiPort());
+        log.info("  no authentication — bind to a trusted network only");
     }
 
     /**
@@ -179,26 +199,26 @@ public class MqApi {
     private static void bootstrapResponders(AppConfig cfg, ResponderManager manager) {
         if (cfg.respondersFile() == null || cfg.respondersFile().isBlank()) return;
         ObjectMapper lenient = JsonMapper.builder()
-                .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .build();
         JsonNode root;
         try {
             root = lenient.readTree(new java.io.File(cfg.respondersFile()));
         } catch (IOException e) {
-            log.error("Не удалось прочитать файл респондеров {}: {}", cfg.respondersFile(), e.toString());
+            log.error("Cannot read responders file {}: {}", cfg.respondersFile(), e.toString());
             return;
         }
         if (!root.isArray()) {
-            log.error("Файл респондеров {} должен содержать JSON-массив конфигураций", cfg.respondersFile());
+            log.error("Responders file {} must contain a JSON array of configurations", cfg.respondersFile());
             return;
         }
         for (JsonNode node : root) {
             try {
-                Responder.Status st = manager.create(lenient.treeToValue(node, ResponderConfig.class));
-                log.info("Респондер '{}' запущен из {}: {} -> {}", st.name(), cfg.respondersFile(),
+                ResponderStatus st = manager.create(lenient.treeToValue(node, ResponderConfig.class));
+                log.info("Responder '{}' started from {}: {} -> {}", st.name(), cfg.respondersFile(),
                         st.requestQueue(), st.wiremockUrl());
             } catch (Exception e) {
-                log.error("Запись респондера из {} пропущена: {}", cfg.respondersFile(), e.toString());
+                log.error("Skipped a responder entry from {}: {}", cfg.respondersFile(), e.toString());
             }
         }
     }
@@ -208,29 +228,45 @@ public class MqApi {
     @OpenApi(
             path = "/health",
             methods = HttpMethod.GET,
-            summary = "Проверка соединения с queue manager",
+            operationId = "getHealth",
+            summary = "Check the queue manager connection",
+            description = "Opens a connection to the queue manager and closes it immediately. "
+                    + "MQ failures are reported with their symbolic reason name.",
             tags = "service",
             responses = {
-                    @OpenApiResponse(status = "200", description = "Соединение установлено"),
-                    @OpenApiResponse(status = "502", description = "Queue manager недоступен",
+                    @OpenApiResponse(status = "200", description = "Connection established",
+                            content = @OpenApiContent(from = HealthResponse.class)),
+                    @OpenApiResponse(status = "403", description = "MQ rejected the credentials (MQRC_NOT_AUTHORIZED)",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager, host or channel unavailable",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "500", description = "Any other MQ reason code",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void health(Context ctx) throws MQException, IOException {
         mq.ping();
-        ctx.json(Map.of("status", "ok", "qmgr", cfg.qmgr(), "host", cfg.host() + ":" + cfg.port()));
+        ctx.json(new HealthResponse("ok", cfg.qmgr(), cfg.host() + ":" + cfg.port(), API_VERSION));
     }
 
     @OpenApi(
             path = "/queues/{queue}",
             methods = HttpMethod.GET,
-            summary = "Атрибуты очереди",
-            description = "Глубина, лимиты, счётчики открытий, inhibit-флаги. Только локальные очереди "
-                    + "(remote/alias дают 400).",
+            operationId = "getQueue",
+            summary = "Queue attributes",
+            description = "Current depth, limits, open counts and inhibit flags. Local queues only — "
+                    + "remote queues and aliases cannot be inquired and return 400.",
             tags = "queues",
-            pathParams = @OpenApiParam(name = "queue", description = "Имя очереди", required = true),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
+                    example = "DEV.QUEUE.1"),
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = QueueInfoResponse.class)),
-                    @OpenApiResponse(status = "404", description = "Нет такой очереди",
+                    @OpenApiResponse(status = "400", description = "Not a local queue (remote or alias)",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "403", description = "Not authorized for this queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "404", description = "No such queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager unavailable",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void queueInfo(Context ctx) throws MQException, IOException {
@@ -243,69 +279,116 @@ public class MqApi {
     @OpenApi(
             path = "/queues/{queue}/messages",
             methods = HttpMethod.GET,
-            summary = "Browse очереди без удаления сообщений",
-            description = "MQMD-поля, RFH2/JMS-свойства (properties) и превью тел. Тела ограничены 256 КБ "
-                    + "на сообщение (bodyTruncated) и 64 МБ на ответ; порядок — как отдаёт MQ "
-                    + "(при MSGDLVSQ(PRIORITY) приоритетные раньше).",
+            operationId = "browseMessages",
+            summary = "Browse a queue without consuming messages",
+            description = "Returns MQMD fields, RFH2/JMS properties and a text preview per message. "
+                    + "Bodies are capped at 256 KB per message (`bodyTruncated`) and 64 MB per response; "
+                    + "the full body is served by GET /queues/{queue}/messages/{messageId}.\n\n"
+                    + "Message order is whatever MQ delivers — with the default MSGDLVSQ(PRIORITY) "
+                    + "higher-priority messages come first, not the order they were put.\n\n"
+                    + "Paging: while `moreAvailable` is true, repeat the call with `after=<nextAfter>`.",
             tags = "messages",
-            pathParams = @OpenApiParam(name = "queue", description = "Имя очереди", required = true),
-            queryParams = @OpenApiParam(name = "limit", type = Integer.class,
-                    description = "Максимум сообщений в ответе (1..1000, дефолт 200)"),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
+                    example = "DEV.QUEUE.1"),
+            queryParams = {
+                    @OpenApiParam(name = "limit", type = Integer.class,
+                            description = "Maximum messages in the response (1..1000, default 200)", example = "200"),
+                    @OpenApiParam(name = "after",
+                            description = "MsgId of the last message of the previous page (the `nextAfter` field). "
+                                    + "404 if that message is no longer in the queue.")
+            },
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = BrowseResponse.class)),
-                    @OpenApiResponse(status = "404", description = "Нет такой очереди",
+                    @OpenApiResponse(status = "400", description = "Invalid limit or after, or not a local queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "403", description = "Not authorized for this queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "404", description = "No such queue, or the `after` message is gone",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager unavailable",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void browse(Context ctx) throws MQException, IOException {
         String queue = ctx.pathParam("queue");
         int limit = intQuery(ctx, "limit", DEFAULT_BROWSE_LIMIT, 1, MAX_BROWSE_LIMIT);
-        MqService.BrowseResult r = mq.browse(queue, limit);
+        String afterHex = ctx.queryParam("after");
+        byte[] after = afterHex == null || afterHex.isBlank() ? null : parseId(afterHex, "after");
+
+        MqService.BrowseResult r = mq.browse(queue, limit, after);
         List<MessageSummary> messages = new ArrayList<>(r.messages().size());
         for (StoredMessage m : r.messages()) messages.add(toSummary(m));
-        ctx.json(new BrowseResponse(queue, r.depth(), messages.size(), r.moreAvailable(), messages));
-        log.info("BROWSE {}: {} из {}", queue, messages.size(), r.depth());
+        String nextAfter = r.moreAvailable() && !messages.isEmpty()
+                ? messages.get(messages.size() - 1).messageId()
+                : null;
+        ctx.json(new BrowseResponse(queue, r.depth(), messages.size(), r.moreAvailable(), nextAfter, messages));
+        log.info("BROWSE {}: {} of {}", queue, messages.size(), r.depth());
     }
 
     @OpenApi(
             path = "/queues/{queue}/messages",
             methods = HttpMethod.POST,
-            summary = "Положить сообщение в очередь",
-            description = "Тело запроса → тело сообщения (текст перекодируется в X-MQ-Character-Set, "
-                    + "application/octet-stream или X-MQ-Format: NONE — байты как есть). "
-                    + "usr-свойства RFH2 задаются заголовками X-MQ-Usr-<имя> или X-MQ-Properties "
-                    + "(JSON-объект; сохраняет регистр имён — предпочтителен для автоматизации). "
-                    + "Ключи с точкой (jms.Dst) уходят в родные папки RFH2.",
+            operationId = "putMessage",
+            summary = "Put a message on a queue",
+            description = "The request body becomes the message body: text is transcoded from the request "
+                    + "charset into `X-MQ-Character-Set` (default 1208 = UTF-8); `application/octet-stream` "
+                    + "or `X-MQ-Format: NONE` passes bytes through untouched.\n\n"
+                    + "RFH2 properties come from `X-MQ-Usr-<name>` headers, `X-MQ-Prop-<folder.name>` for "
+                    + "non-usr folders, or `X-MQ-Properties` (a JSON object — preferred for automation, "
+                    + "because HTTP header *names* are case-insensitive while MQ property names are not).\n\n"
+                    + "The `Location` response header points at the created message.",
             tags = "messages",
-            pathParams = @OpenApiParam(name = "queue", description = "Имя очереди", required = true),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
+                    example = "DEV.QUEUE.1"),
             headers = {
                     @OpenApiParam(name = "X-MQ-Message-Type",
-                            description = "DATAGRAM (дефолт) / REQUEST / REPLY / REPORT или число"),
-                    @OpenApiParam(name = "X-MQ-Format", description = "Формат тела (до 8 символов; NONE = бинарь), дефолт MQSTR"),
-                    @OpenApiParam(name = "X-MQ-Character-Set", type = Integer.class, description = "CCSID тела, дефолт 1208"),
+                            description = "DATAGRAM (default) / REQUEST / REPLY / REPORT, or a numeric MQMT value",
+                            example = "DATAGRAM"),
+                    @OpenApiParam(name = "X-MQ-Format",
+                            description = "Body format, up to 8 characters; NONE = binary (default MQSTR)",
+                            example = "MQSTR"),
+                    @OpenApiParam(name = "X-MQ-Character-Set", type = Integer.class,
+                            description = "Body CCSID (default 1208)", example = "1208"),
                     @OpenApiParam(name = "X-MQ-Encoding", type = Integer.class, description = "MQMD Encoding"),
-                    @OpenApiParam(name = "X-MQ-Message-Id", description = "hex до 48 символов"),
-                    @OpenApiParam(name = "X-MQ-Correlation-Id", description = "hex до 48 символов"),
-                    @OpenApiParam(name = "X-MQ-Reply-To-Queue", description = "MQMD ReplyToQ (обязателен для REQUEST)"),
+                    @OpenApiParam(name = "X-MQ-Message-Id",
+                            description = "Hex, up to 48 characters (24 bytes); MQ generates one when omitted"),
+                    @OpenApiParam(name = "X-MQ-Correlation-Id", description = "Hex, up to 48 characters (24 bytes)"),
+                    @OpenApiParam(name = "X-MQ-Reply-To-Queue",
+                            description = "MQMD ReplyToQ — MQ requires it when the message type is REQUEST",
+                            example = "DEV.QUEUE.3"),
                     @OpenApiParam(name = "X-MQ-Reply-To-Queue-Manager", description = "MQMD ReplyToQMgr"),
                     @OpenApiParam(name = "X-MQ-Priority", type = Integer.class, description = "0–9"),
-                    @OpenApiParam(name = "X-MQ-Persistence", type = Integer.class, description = "0 / 1 / 2"),
+                    @OpenApiParam(name = "X-MQ-Persistence", type = Integer.class,
+                            description = "0 = not persistent, 1 = persistent, 2 = queue default"),
                     @OpenApiParam(name = "X-MQ-Expiry", type = Integer.class,
-                            description = "Десятые доли секунды, -1 = безлимит"),
+                            description = "Tenths of a second; -1 = unlimited"),
                     @OpenApiParam(name = "X-MQ-Properties",
-                            description = "usr-свойства одним JSON-объектом: {\"operation\":\"CreateOrder\"}")
+                            description = "RFH2 properties as one JSON object; dotted keys go to their native folders",
+                            example = "{\"operation\":\"CreateOrder\"}")
             },
-            requestBody = @OpenApiRequestBody(description = "Тело сообщения как есть (JSON/XML/текст/бинарь)",
+            requestBody = @OpenApiRequestBody(description = "Message body, taken as-is",
                     content = {
-                            @OpenApiContent(mimeType = "application/json", type = "object"),
-                            @OpenApiContent(mimeType = "application/xml", type = "string"),
+                            @OpenApiContent(mimeType = "application/json", type = "object",
+                                    example = "{\"orderId\": 42, \"customer\": \"ACME\"}"),
+                            @OpenApiContent(mimeType = "application/xml", type = "string",
+                                    example = "<order><id>42</id></order>"),
                             @OpenApiContent(mimeType = "text/plain", type = "string"),
                             @OpenApiContent(mimeType = "application/octet-stream", type = "string", format = "binary")
                     }),
             responses = {
-                    @OpenApiResponse(status = "201", content = @OpenApiContent(from = PutResponse.class)),
-                    @OpenApiResponse(status = "400", description = "Невалидные заголовки",
+                    @OpenApiResponse(status = "201", description = "Message put; `Location` points at it",
+                            content = @OpenApiContent(from = PutResponse.class)),
+                    @OpenApiResponse(status = "400",
+                            description = "Invalid X-MQ-* header, or MQ rejected an MQMD field",
                             content = @OpenApiContent(from = ErrorResponse.class)),
-                    @OpenApiResponse(status = "413", description = "Сообщение больше MAXMSGL очереди/канала",
+                    @OpenApiResponse(status = "403", description = "Not authorized for this queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "404", description = "No such queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "409", description = "Queue full or put inhibited",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "413", description = "Message exceeds MAXMSGL of queue, channel or QM",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager unavailable",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void put(Context ctx) throws MQException, IOException {
@@ -313,74 +396,158 @@ public class MqApi {
         PutOptions opts = parsePutOptions(ctx);
         byte[] body = requestBodyBytes(ctx, opts);
         MqService.PutResult r = mq.put(queue, Messages.build(body, opts));
+        String messageId = Messages.hex(r.messageId());
+        ctx.header("Location", "/queues/" + URLEncoder.encode(queue, StandardCharsets.UTF_8)
+                + "/messages/" + messageId);
         ctx.status(HttpStatus.CREATED);
-        ctx.json(new PutResponse(queue, Messages.hex(r.messageId()), Messages.hex(r.correlationId())));
-        log.info("PUT {}: msgId={}", queue, Messages.hex(r.messageId()));
+        ctx.json(new PutResponse(queue, messageId, Messages.hex(r.correlationId())));
+        log.info("PUT {}: msgId={}", queue, messageId);
     }
 
     @OpenApi(
             path = "/queues/{queue}/messages/{messageId}",
             methods = HttpMethod.GET,
-            summary = "Одно сообщение по MsgId, без удаления",
-            description = "Тело сообщения — телом ответа (текст перекодируется в UTF-8; ?raw=true — байты "
-                    + "без перекодировки). MQMD и свойства — в заголовках ответа X-MQ-* "
-                    + "(X-MQ-Message-Id, X-MQ-Correlation-Id, X-MQ-Format, X-MQ-Usr-<имя>, X-MQ-Properties и др.).",
+            operationId = "getMessage",
+            summary = "Read one message by MsgId, without consuming it",
+            description = "The message body is the response body: text is transcoded to UTF-8 and the "
+                    + "`Content-Type` is sniffed from the content; binary comes as `application/octet-stream`. "
+                    + "`?raw=true` returns the bytes exactly as stored.\n\n"
+                    + "MQMD fields and RFH2 properties come back as `X-MQ-*` response headers — the same names "
+                    + "POST accepts, so copying them reproduces the message. If the properties do not fit the "
+                    + "header budget, `X-MQ-Properties-Omitted` says so and the full set is available from the "
+                    + "browse endpoint.",
             tags = "messages",
             pathParams = {
-                    @OpenApiParam(name = "queue", description = "Имя очереди", required = true),
-                    @OpenApiParam(name = "messageId", description = "MsgId в hex (48 символов)", required = true)
+                    @OpenApiParam(name = "queue", description = "Queue name", required = true, example = "DEV.QUEUE.1"),
+                    @OpenApiParam(name = "messageId", description = "MsgId in hex (48 characters)", required = true)
             },
             queryParams = @OpenApiParam(name = "raw", type = Boolean.class,
-                    description = "true — тело без перекодировки, application/octet-stream"),
+                    description = "true — return the raw bytes as application/octet-stream, no transcoding"),
             responses = {
-                    @OpenApiResponse(status = "200", description = "Тело сообщения; метаданные в X-MQ-* заголовках",
-                            content = @OpenApiContent(mimeType = "*/*")),
-                    @OpenApiResponse(status = "404", description = "Нет сообщения с таким MsgId",
+                    @OpenApiResponse(status = "200", description = "Message body; metadata in X-MQ-* headers",
+                            headers = {
+                                    @OpenApiParam(name = "X-MQ-Message-Id", description = "MsgId in hex"),
+                                    @OpenApiParam(name = "X-MQ-Correlation-Id", description = "CorrelId in hex"),
+                                    @OpenApiParam(name = "X-MQ-Message-Type",
+                                            description = "DATAGRAM / REQUEST / REPLY / REPORT"),
+                                    @OpenApiParam(name = "X-MQ-Format",
+                                            description = "Format of the body itself, e.g. MQSTR"),
+                                    @OpenApiParam(name = "X-MQ-Mqmd-Format",
+                                            description = "MQMD format on the wire: MQHRF2 when the message carries "
+                                                    + "an RFH2 header, MQDEAD for dead-letter messages"),
+                                    @OpenApiParam(name = "X-MQ-Character-Set", description = "Body CCSID"),
+                                    @OpenApiParam(name = "X-MQ-Encoding", description = "MQMD Encoding"),
+                                    @OpenApiParam(name = "X-MQ-Priority", description = "0–9"),
+                                    @OpenApiParam(name = "X-MQ-Persistence", description = "0 or 1"),
+                                    @OpenApiParam(name = "X-MQ-Expiry",
+                                            description = "Tenths of a second, -1 = unlimited"),
+                                    @OpenApiParam(name = "X-MQ-Put-DateTime", description = "ISO-8601 put timestamp"),
+                                    @OpenApiParam(name = "X-MQ-Reply-To-Queue", description = "MQMD ReplyToQ"),
+                                    @OpenApiParam(name = "X-MQ-Reply-To-Queue-Manager",
+                                            description = "MQMD ReplyToQMgr"),
+                                    @OpenApiParam(name = "X-MQ-User-Id", description = "MQMD UserIdentifier"),
+                                    @OpenApiParam(name = "X-MQ-Put-Appl-Name", description = "MQMD PutApplName"),
+                                    @OpenApiParam(name = "X-MQ-Body-Truncated",
+                                            description = "Present when the body was capped"),
+                                    @OpenApiParam(name = "X-MQ-Usr-{name}",
+                                            description = "One header per usr-folder property"),
+                                    @OpenApiParam(name = "X-MQ-Prop-{folder.name}",
+                                            description = "One header per property of a non-usr folder "
+                                                    + "(jms.*, mcd.*, dlh.*)"),
+                                    @OpenApiParam(name = "X-MQ-Properties",
+                                            description = "All properties as one JSON object, names case-exact"),
+                                    @OpenApiParam(name = "X-MQ-Encoded-Headers",
+                                            description = "Comma-separated names of headers whose values are "
+                                                    + "URL-encoded because they are not ASCII"),
+                                    @OpenApiParam(name = "X-MQ-Properties-Omitted",
+                                            description = "Present when properties exceeded the header budget")
+                            },
+                            content = {
+                                    @OpenApiContent(mimeType = "application/json", type = "object"),
+                                    @OpenApiContent(mimeType = "application/xml", type = "string"),
+                                    @OpenApiContent(mimeType = "text/plain", type = "string"),
+                                    @OpenApiContent(mimeType = "application/octet-stream", type = "string",
+                                            format = "binary")
+                            }),
+                    @OpenApiResponse(status = "400", description = "messageId is not valid hex, or invalid raw value",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "403", description = "Not authorized for this queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "404", description = "No such queue, or no message with that MsgId",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager unavailable",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void getMessage(Context ctx) throws MQException, IOException {
         StoredMessage m = mq.getByMessageId(ctx.pathParam("queue"),
-                parseId(ctx.pathParam("messageId")), false);
+                parseId(ctx.pathParam("messageId"), "messageId"), false);
         respondMessage(ctx, m);
     }
 
     @OpenApi(
             path = "/queues/{queue}/messages/{messageId}",
             methods = HttpMethod.DELETE,
-            summary = "Забрать одно сообщение по MsgId (destructive get)",
-            description = "Ответ — само сообщение, в том же виде, что и GET; сообщение удаляется из очереди.",
+            operationId = "consumeMessage",
+            summary = "Consume one message by MsgId (destructive get)",
+            description = "Identical to the GET form, but the message is removed from the queue. "
+                    + "The response is the message itself, so nothing is lost.",
             tags = "messages",
             pathParams = {
-                    @OpenApiParam(name = "queue", description = "Имя очереди", required = true),
-                    @OpenApiParam(name = "messageId", description = "MsgId в hex (48 символов)", required = true)
+                    @OpenApiParam(name = "queue", description = "Queue name", required = true, example = "DEV.QUEUE.1"),
+                    @OpenApiParam(name = "messageId", description = "MsgId in hex (48 characters)", required = true)
             },
             queryParams = @OpenApiParam(name = "raw", type = Boolean.class,
-                    description = "true — тело без перекодировки, application/octet-stream"),
+                    description = "true — return the raw bytes as application/octet-stream, no transcoding"),
             responses = {
-                    @OpenApiResponse(status = "200", description = "Забранное сообщение",
-                            content = @OpenApiContent(mimeType = "*/*")),
-                    @OpenApiResponse(status = "404", description = "Нет сообщения с таким MsgId",
+                    @OpenApiResponse(status = "200", description = "The consumed message; metadata in X-MQ-* headers",
+                            content = {
+                                    @OpenApiContent(mimeType = "application/json", type = "object"),
+                                    @OpenApiContent(mimeType = "application/xml", type = "string"),
+                                    @OpenApiContent(mimeType = "text/plain", type = "string"),
+                                    @OpenApiContent(mimeType = "application/octet-stream", type = "string",
+                                            format = "binary")
+                            }),
+                    @OpenApiResponse(status = "400", description = "messageId is not valid hex",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "403", description = "Not authorized for this queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "404", description = "No such queue, or no message with that MsgId",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "409", description = "Queue held exclusively, or get inhibited",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager unavailable",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void consumeMessage(Context ctx) throws MQException, IOException {
         String queue = ctx.pathParam("queue");
-        StoredMessage m = mq.getByMessageId(queue, parseId(ctx.pathParam("messageId")), true);
+        StoredMessage m = mq.getByMessageId(queue, parseId(ctx.pathParam("messageId"), "messageId"), true);
         respondMessage(ctx, m);
-        log.info("GET(destructive) {}: msgId={}", queue, Messages.hex(m.messageId()));
+        log.info("CONSUME {}: msgId={}", queue, Messages.hex(m.messageId()));
     }
 
     @OpenApi(
             path = "/queues/{queue}/messages",
             methods = HttpMethod.DELETE,
-            summary = "Очистить очередь",
-            description = "Destructive get всех сообщений без передачи тел по сети (truncated get). "
-                    + "Число итераций ограничено глубиной на момент старта; докинутое во время очистки "
-                    + "видно в remaining.",
+            operationId = "purgeQueue",
+            summary = "Purge a queue (destructive, irreversible)",
+            description = "Destructive get of every message without transferring bodies over the network "
+                    + "(truncated get with a zero buffer), so clearing tens of thousands of messages takes "
+                    + "seconds. The iteration count is bounded by the depth at start; anything produced during "
+                    + "the purge is reported in `remaining`.",
             tags = "messages",
-            pathParams = @OpenApiParam(name = "queue", description = "Имя очереди", required = true),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
+                    example = "DEV.QUEUE.1"),
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = PurgeResponse.class)),
-                    @OpenApiResponse(status = "409", description = "Очередь занята (exclusive) или get запрещён",
+                    @OpenApiResponse(status = "400", description = "Not a local queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "403", description = "Not authorized for this queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "404", description = "No such queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "409", description = "Queue held exclusively, or get inhibited",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager unavailable",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void purge(Context ctx) throws MQException, IOException {
@@ -393,33 +560,90 @@ public class MqApi {
     @OpenApi(
             path = "/rpc",
             methods = HttpMethod.POST,
-            summary = "Синхронный запрос-ответ через пару очередей",
-            description = "Кладёт сообщение (тело + X-MQ-* заголовки, как в POST /queues/{queue}/messages) "
-                    + "в requestQueue и ждёт скоррелированный ответ из replyQueue. ReplyToQ автоматически = "
-                    + "replyQueue, тип по умолчанию REQUEST. correlation=msgId (стандарт MQ): ответ ищется по "
-                    + "CorrelId = MsgId запроса; corrId (passthrough): по CorrelId запроса, требуется "
-                    + "X-MQ-Correlation-Id, запрос уходит с MQRO_PASS_CORREL_ID.",
+            operationId = "requestReply",
+            summary = "Synchronous request-reply over a pair of queues",
+            description = "Puts the body and `X-MQ-*` headers (exactly as POST /queues/{queue}/messages does) "
+                    + "on `requestQueue`, then waits for the correlated reply on `replyQueue`. ReplyToQ is set "
+                    + "to `replyQueue` automatically and the message type defaults to REQUEST.\n\n"
+                    + "`correlation=msgId` (default, the MQ standard) matches the reply by "
+                    + "CorrelId = request MsgId. `correlation=corrId` (passthrough) matches by "
+                    + "CorrelId = request CorrelId; it requires `X-MQ-Correlation-Id` and sends the request with "
+                    + "MQRO_PASS_CORREL_ID so that report-honoring integrations reply as expected.\n\n"
+                    + "On timeout the request is already on the queue — see the 504 response headers.",
             tags = "rpc",
             queryParams = {
-                    @OpenApiParam(name = "requestQueue", description = "Очередь запросов", required = true),
-                    @OpenApiParam(name = "replyQueue", description = "Очередь ответов", required = true),
+                    @OpenApiParam(name = "requestQueue", description = "Queue to put the request on",
+                            required = true, example = "APP.REQUEST.Q"),
+                    @OpenApiParam(name = "replyQueue", description = "Queue to wait for the reply on",
+                            required = true, example = "APP.REPLY.Q"),
                     @OpenApiParam(name = "timeoutSeconds", type = Integer.class,
-                            description = "Ожидание ответа, 1..300 (дефолт 30)"),
-                    @OpenApiParam(name = "correlation", description = "msgId (дефолт) или corrId")
+                            description = "Reply timeout, 1..300 (default 30)", example = "30"),
+                    @OpenApiParam(name = "correlation", description = "msgId (default) or corrId", example = "msgId")
             },
-            requestBody = @OpenApiRequestBody(description = "Тело запроса как есть",
+            headers = {
+                    @OpenApiParam(name = "X-MQ-Properties",
+                            description = "RFH2 properties as one JSON object — this is how the integration "
+                                    + "(or a mq-workbench responder) picks the operation",
+                            example = "{\"operation\":\"CreateOrder\"}"),
+                    @OpenApiParam(name = "X-MQ-Correlation-Id",
+                            description = "Hex, up to 48 characters; required when correlation=corrId"),
+                    @OpenApiParam(name = "X-MQ-Message-Type",
+                            description = "REQUEST by default; override only if the integration expects otherwise"),
+                    @OpenApiParam(name = "X-MQ-Format", description = "Body format (default MQSTR)"),
+                    @OpenApiParam(name = "X-MQ-Character-Set", type = Integer.class,
+                            description = "Body CCSID (default 1208)"),
+                    @OpenApiParam(name = "X-MQ-Reply-To-Queue",
+                            description = "Overrides MQMD ReplyToQ if the integration must answer elsewhere"),
+                    @OpenApiParam(name = "X-MQ-Priority", type = Integer.class, description = "0–9"),
+                    @OpenApiParam(name = "X-MQ-Persistence", type = Integer.class, description = "0 / 1 / 2"),
+                    @OpenApiParam(name = "X-MQ-Expiry", type = Integer.class,
+                            description = "Tenths of a second; -1 = unlimited")
+            },
+            requestBody = @OpenApiRequestBody(description = "Request body, taken as-is",
                     content = {
-                            @OpenApiContent(mimeType = "application/json", type = "object"),
+                            @OpenApiContent(mimeType = "application/json", type = "object",
+                                    example = "{\"customer\": \"ACME\", \"amount\": 150300}"),
                             @OpenApiContent(mimeType = "application/xml", type = "string"),
                             @OpenApiContent(mimeType = "text/plain", type = "string"),
                             @OpenApiContent(mimeType = "application/octet-stream", type = "string", format = "binary")
                     }),
             responses = {
                     @OpenApiResponse(status = "200",
-                            description = "Ответ интеграции: тело + X-MQ-* заголовки + X-MQ-Request-Message-Id",
-                            content = @OpenApiContent(mimeType = "*/*")),
-                    @OpenApiResponse(status = "504", description = "Ответ не пришёл за timeoutSeconds; "
-                            + "запрос уже лежит в requestQueue",
+                            description = "The integration's reply: body plus X-MQ-* headers",
+                            headers = {
+                                    @OpenApiParam(name = "X-MQ-Request-Message-Id",
+                                            description = "MsgId of the request that was put"),
+                                    @OpenApiParam(name = "X-MQ-Message-Id", description = "MsgId of the reply"),
+                                    @OpenApiParam(name = "X-MQ-Correlation-Id", description = "CorrelId of the reply")
+                            },
+                            content = {
+                                    @OpenApiContent(mimeType = "application/json", type = "object"),
+                                    @OpenApiContent(mimeType = "application/xml", type = "string"),
+                                    @OpenApiContent(mimeType = "text/plain", type = "string"),
+                                    @OpenApiContent(mimeType = "application/octet-stream", type = "string",
+                                            format = "binary")
+                            }),
+                    @OpenApiResponse(status = "400",
+                            description = "Missing requestQueue/replyQueue, unknown correlation mode, invalid header",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "403", description = "Not authorized for one of the queues",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "404", description = "No such request or reply queue",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "409", description = "Reply queue held exclusively, or get inhibited",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "502", description = "Queue manager unavailable",
+                            content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "504",
+                            description = "No reply within timeoutSeconds. The request is already on requestQueue: "
+                                    + "its MsgId is in X-MQ-Request-Message-Id and the awaited CorrelId is in "
+                                    + "X-MQ-Correlation-Id, so the reply can still be collected later.",
+                            headers = {
+                                    @OpenApiParam(name = "X-MQ-Request-Message-Id",
+                                            description = "MsgId of the request that was put"),
+                                    @OpenApiParam(name = "X-MQ-Correlation-Id",
+                                            description = "CorrelId the service waited for")
+                            },
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void rpc(Context ctx) throws MQException, IOException {
@@ -428,12 +652,14 @@ public class MqApi {
         int timeout = intQuery(ctx, "timeoutSeconds", DEFAULT_RPC_TIMEOUT_SECONDS, 1, MAX_RPC_TIMEOUT_SECONDS);
         String correlation = ctx.queryParam("correlation");
         boolean byCorrelId = "corrId".equalsIgnoreCase(correlation);
-        if (correlation != null && !byCorrelId && !"msgId".equalsIgnoreCase(correlation)) {
-            throw new BadInput("correlation должен быть msgId (стандарт: CorrelId ответа = MsgId запроса) или corrId (passthrough)");
+        if (correlation != null && !correlation.isBlank() && !byCorrelId
+                && !"msgId".equalsIgnoreCase(correlation)) {
+            throw new BadInput("correlation must be msgId (reply CorrelId = request MsgId, the MQ standard) "
+                    + "or corrId (passthrough), got: " + correlation);
         }
         PutOptions opts = parsePutOptions(ctx);
         if (byCorrelId && opts.correlationId() == null) {
-            throw new BadInput("correlation=corrId требует заголовок X-MQ-Correlation-Id");
+            throw new BadInput("correlation=corrId requires the X-MQ-Correlation-Id header");
         }
         byte[] body = requestBodyBytes(ctx, opts);
         MQMessage request = Messages.build(body, opts);
@@ -443,41 +669,56 @@ public class MqApi {
         MqService.RpcResult r = mq.rpc(requestQueue, replyQueue, request, byCorrelId, timeout);
         ctx.header("X-MQ-Request-Message-Id", Messages.hex(r.requestMessageId()));
         if (r.reply() == null) {
+            // машиночитаемая корреляция: по этому CorrelId ответ можно добрать позже
+            ctx.header("X-MQ-Correlation-Id", Messages.hex(r.correlationUsed()));
             ctx.status(HttpStatus.GATEWAY_TIMEOUT);
             ctx.json(new ErrorResponse("RPC timeout",
-                    "Ответ с CorrelId=" + Messages.hex(r.correlationUsed())
-                            + " не появился в " + replyQueue + " за " + timeout + " с "
-                            + "(запрос уже лежит в " + requestQueue + ", msgId=" + Messages.hex(r.requestMessageId()) + ")",
+                    "No reply with CorrelId=" + Messages.hex(r.correlationUsed()) + " arrived on " + replyQueue
+                            + " within " + timeout + "s; the request is on " + requestQueue
+                            + " with MsgId=" + Messages.hex(r.requestMessageId()),
                     null, null, null));
-            log.info("RPC {} -> {}: таймаут {} с", requestQueue, replyQueue, timeout);
+            log.info("RPC {} -> {}: timed out after {}s", requestQueue, replyQueue, timeout);
             return;
         }
         respondMessage(ctx, r.reply());
-        log.info("RPC {} -> {}: ответ msgId={}", requestQueue, replyQueue, Messages.hex(r.reply().messageId()));
+        log.info("RPC {} -> {}: reply msgId={}", requestQueue, replyQueue, Messages.hex(r.reply().messageId()));
     }
 
     @OpenApi(
             path = "/responders",
             methods = HttpMethod.POST,
-            summary = "Создать и запустить WireMock-респондер",
-            description = "Фоновый слушатель requestQueue: каждое сообщение уходит в WireMock как "
-                    + "POST {wiremockUrl}{pathTemplate} (плейсхолдер {operation} — значение usr-свойства "
-                    + "operationProperty, дефолт 'operation'), тело ответа стаба кладётся в очередь ответов "
-                    + "с корреляцией. Очередь ответов: MQMD ReplyToQ запроса, иначе replyQueue из конфига. "
-                    + "correlation: auto (дефолт — уважает MQMD Report-флаги, как MQReply в IIB/ACE), "
-                    + "msgId (CorrelId ответа = MsgId запроса), corrId (passthrough). "
-                    + "Стаб управляет метаданными ответа заголовками X-MQ-Properties/X-MQ-Format/"
-                    + "X-MQ-Character-Set/X-MQ-Message-Type/X-MQ-Expiry; HTTP 204 = не отвечать (негативные "
-                    + "сценарии); не-2xx = ошибка в статистику. Респондеры живут в памяти процесса; "
-                    + "для автостарта после рестарта — файл --responders / RESPONDERS_FILE с массивом таких же объектов.",
+            operationId = "createResponder",
+            summary = "Create and start a WireMock-backed responder",
+            description = "A responder is a background listener on `requestQueue`. For every message it reads "
+                    + "it calls WireMock as POST {wiremockUrl}{pathTemplate} — where `{operation}` is the value "
+                    + "of the `operationProperty` RFH2 property — and puts the stub's response body on the reply "
+                    + "queue with proper correlation.\n\n"
+                    + "The reply goes to the request's MQMD ReplyToQ (honoring ReplyToQMgr for cross-QM "
+                    + "request-reply) and falls back to `replyQueue`.\n\n"
+                    + "The stub controls reply metadata through its own response headers (`X-MQ-Properties`, "
+                    + "`X-MQ-Format`, `X-MQ-Character-Set`, `X-MQ-Message-Type`, `X-MQ-Expiry`). "
+                    + "**HTTP 204 means stay silent** — for testing how the system under test copes with an "
+                    + "integration that never answers. Any non-2xx counts as an error in the statistics and no "
+                    + "reply is sent.\n\n"
+                    + "Responders live in process memory; use `--responders=file.json` (or `RESPONDERS_FILE`) to "
+                    + "start them together with the service.",
             tags = "responders",
             requestBody = @OpenApiRequestBody(required = true,
-                    content = @OpenApiContent(from = ResponderConfig.class)),
+                    content = @OpenApiContent(from = ResponderConfig.class,
+                            example = "{\n"
+                                    + "  \"name\": \"orders-stub\",\n"
+                                    + "  \"requestQueue\": \"APP.REQUEST.Q\",\n"
+                                    + "  \"replyQueue\": \"APP.REPLY.Q\",\n"
+                                    + "  \"wiremockUrl\": \"http://localhost:8888\"\n"
+                                    + "}")),
             responses = {
-                    @OpenApiResponse(status = "201", content = @OpenApiContent(from = Responder.Status.class)),
-                    @OpenApiResponse(status = "400", description = "Неполная/невалидная конфигурация",
+                    @OpenApiResponse(status = "201", description = "Responder started; `Location` points at it",
+                            content = @OpenApiContent(from = ResponderStatus.class)),
+                    @OpenApiResponse(status = "400",
+                            description = "Missing or invalid configuration (name, requestQueue, wiremockUrl, "
+                                    + "correlation mode, timeout range)",
                             content = @OpenApiContent(from = ErrorResponse.class)),
-                    @OpenApiResponse(status = "409", description = "Имя уже занято",
+                    @OpenApiResponse(status = "409", description = "A responder with that name already exists",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void createResponder(Context ctx) {
@@ -487,21 +728,26 @@ public class MqApi {
         } catch (Exception e) {
             Throwable root = e;
             while (root.getCause() != null) root = root.getCause();
-            throw new BadInput("Тело запроса должно быть JSON-объектом ResponderConfig: " + root.getMessage());
+            throw new BadInput("Request body must be a ResponderConfig JSON object: " + root.getMessage());
         }
-        Responder.Status status = responders.create(config);
+        ResponderStatus status = responders.create(config);
+        ctx.header("Location", "/responders/" + URLEncoder.encode(status.name(), StandardCharsets.UTF_8));
         ctx.status(HttpStatus.CREATED);
         ctx.json(status);
-        log.info("RESPONDER '{}' создан: {} -> {}", status.name(), status.requestQueue(), status.wiremockUrl());
+        log.info("RESPONDER '{}' created: {} -> {}", status.name(), status.requestQueue(), status.wiremockUrl());
     }
 
     @OpenApi(
             path = "/responders",
             methods = HttpMethod.GET,
-            summary = "Список респондеров со статистикой",
+            operationId = "listResponders",
+            summary = "List responders with live statistics",
+            description = "Per responder: its configuration, state (STARTING / RUNNING / RECONNECTING / STOPPED) "
+                    + "and counters — `received`, `replied`, `silenced` (the stub answered 204) and `errors` "
+                    + "with `lastError`.",
             tags = "responders",
             responses = @OpenApiResponse(status = "200",
-                    content = @OpenApiContent(from = Responder.Status[].class)))
+                    content = @OpenApiContent(from = ResponderStatus[].class)))
     private void listResponders(Context ctx) {
         ctx.json(responders.list());
     }
@@ -509,18 +755,20 @@ public class MqApi {
     @OpenApi(
             path = "/responders/{name}",
             methods = HttpMethod.GET,
-            summary = "Статус одного респондера",
+            operationId = "getResponder",
+            summary = "Status of one responder",
             tags = "responders",
-            pathParams = @OpenApiParam(name = "name", description = "Имя респондера", required = true),
+            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true,
+                    example = "orders-stub"),
             responses = {
-                    @OpenApiResponse(status = "200", content = @OpenApiContent(from = Responder.Status.class)),
-                    @OpenApiResponse(status = "404", content = @OpenApiContent(from = ErrorResponse.class))
+                    @OpenApiResponse(status = "200", content = @OpenApiContent(from = ResponderStatus.class)),
+                    @OpenApiResponse(status = "404", description = "No responder with that name",
+                            content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void getResponder(Context ctx) {
-        Responder.Status status = responders.status(ctx.pathParam("name"));
+        ResponderStatus status = responders.status(ctx.pathParam("name"));
         if (status == null) {
-            ctx.status(HttpStatus.NOT_FOUND);
-            ctx.json(new ErrorResponse("Not found", "Нет респондера с именем " + ctx.pathParam("name"), null, null, null));
+            notFoundResponder(ctx, ctx.pathParam("name"));
             return;
         }
         ctx.json(status);
@@ -529,22 +777,34 @@ public class MqApi {
     @OpenApi(
             path = "/responders/{name}",
             methods = HttpMethod.DELETE,
-            summary = "Остановить и удалить респондер",
+            operationId = "deleteResponder",
+            summary = "Stop and remove a responder",
+            description = "Waits for the listener thread to finish (up to 10 s) before answering, so once this "
+                    + "returns the request queue is free — recreating a responder with the same name cannot "
+                    + "leave two competing listeners. Returns the final statistics.",
             tags = "responders",
-            pathParams = @OpenApiParam(name = "name", description = "Имя респондера", required = true),
+            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true,
+                    example = "orders-stub"),
             responses = {
-                    @OpenApiResponse(status = "200", description = "Остановлен"),
-                    @OpenApiResponse(status = "404", content = @OpenApiContent(from = ErrorResponse.class))
+                    @OpenApiResponse(status = "200", description = "Stopped; final statistics returned",
+                            content = @OpenApiContent(from = ResponderStatus.class)),
+                    @OpenApiResponse(status = "404", description = "No responder with that name",
+                            content = @OpenApiContent(from = ErrorResponse.class))
             })
     private void deleteResponder(Context ctx) {
         String name = ctx.pathParam("name");
-        if (!responders.delete(name)) {
-            ctx.status(HttpStatus.NOT_FOUND);
-            ctx.json(new ErrorResponse("Not found", "Нет респондера с именем " + name, null, null, null));
+        ResponderStatus finalStatus = responders.delete(name);
+        if (finalStatus == null) {
+            notFoundResponder(ctx, name);
             return;
         }
-        ctx.json(Map.of("deleted", name));
-        log.info("RESPONDER '{}' остановлен и удалён", name);
+        ctx.json(finalStatus);
+        log.info("RESPONDER '{}' stopped and removed", name);
+    }
+
+    private static void notFoundResponder(Context ctx, String name) {
+        ctx.status(HttpStatus.NOT_FOUND);
+        ctx.json(new ErrorResponse("Not found", "No responder named '" + name + "'", null, null, null));
     }
 
     // ---------- разбор запроса ----------
@@ -553,45 +813,71 @@ public class MqApi {
         Map<String, String> usr = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : ctx.headerMap().entrySet()) {
             String name = e.getKey();
-            if (name.regionMatches(true, 0, USR_HEADER_PREFIX, 0, USR_HEADER_PREFIX.length())
-                    && name.length() > USR_HEADER_PREFIX.length()) {
+            // X-MQ-Usr-<имя> — свойство папки usr, X-MQ-Prop-<папка.имя> — свойство чужой папки:
+            // симметрично тому, что отдаёт respondMessage, чтобы реплей копированием заголовков работал
+            if (startsWithIgnoreCase(name, USR_HEADER_PREFIX)) {
                 usr.put(name.substring(USR_HEADER_PREFIX.length()), e.getValue());
+            } else if (startsWithIgnoreCase(name, PROP_HEADER_PREFIX)) {
+                usr.put(name.substring(PROP_HEADER_PREFIX.length()), e.getValue());
             }
         }
         // HTTP-клиенты вправе менять регистр ИМЁН заголовков (urllib шлёт X-Mq-Usr-Operation),
-        // а имена usr-свойств в MQ регистрозависимы. X-MQ-Properties с JSON-объектом в ЗНАЧЕНИИ
-        // заголовка сохраняет регистр всегда и перекрывает одноимённые X-MQ-Usr-*.
+        // а имена свойств в MQ регистрозависимы. X-MQ-Properties с JSON-объектом в ЗНАЧЕНИИ
+        // заголовка сохраняет регистр всегда и перекрывает одноимённые X-MQ-Usr-*/X-MQ-Prop-*.
         String propsJson = ctx.header(PROPERTIES_HEADER);
         if (propsJson != null && !propsJson.isBlank()) {
             try {
                 JsonNode node = HEADER_JSON.readTree(propsJson);
                 if (!node.isObject()) {
-                    throw new BadInput(PROPERTIES_HEADER + " должен быть JSON-объектом со строковыми значениями");
+                    throw new BadInput(PROPERTIES_HEADER + " must be a JSON object with string values");
                 }
                 node.fields().forEachRemaining(f -> usr.put(f.getKey(),
                         f.getValue().isValueNode() ? f.getValue().asText() : f.getValue().toString()));
             } catch (JsonProcessingException e) {
-                throw new BadInput(PROPERTIES_HEADER + ": невалидный JSON — " + e.getOriginalMessage());
+                throw new BadInput(PROPERTIES_HEADER + ": invalid JSON — " + e.getOriginalMessage());
             }
         }
+
         String format = ctx.header("X-MQ-Format");
-        if (format != null && Messages.padFormat(format).equals(MQConstants.MQFMT_RF_HEADER_2) && !usr.isEmpty()) {
-            throw new BadInput("X-MQ-Format: MQHRF2 несовместим со свойствами (X-MQ-Usr-*/X-MQ-Properties) — "
-                    + "RFH2 добавляется автоматически; MQHRF2 в формате нужен, только если тело уже содержит готовый RFH2");
+        if (format != null && !format.isBlank()) {
+            if (format.trim().length() > MAX_FORMAT_CHARS) {
+                throw new BadInput("X-MQ-Format: at most " + MAX_FORMAT_CHARS + " characters, got "
+                        + format.trim().length());
+            }
+            if (Messages.padFormat(format).equals(MQConstants.MQFMT_RF_HEADER_2) && !usr.isEmpty()) {
+                throw new BadInput("X-MQ-Format: MQHRF2 conflicts with properties (X-MQ-Usr-*, X-MQ-Prop-*, "
+                        + "X-MQ-Properties) — the RFH2 header is built automatically; set MQHRF2 only when the "
+                        + "body already contains a complete RFH2");
+            }
         }
+
+        Integer priority = headerInt(ctx, "X-MQ-Priority");
+        if (priority != null && (priority < 0 || priority > 9)) {
+            throw new BadInput("X-MQ-Priority must be between 0 and 9, got: " + priority);
+        }
+        Integer persistence = headerInt(ctx, "X-MQ-Persistence");
+        if (persistence != null && (persistence < 0 || persistence > 2)) {
+            throw new BadInput("X-MQ-Persistence must be 0 (not persistent), 1 (persistent) "
+                    + "or 2 (queue default), got: " + persistence);
+        }
+
         return new PutOptions(
                 parseMessageType(ctx.header("X-MQ-Message-Type")),
-                ctx.header("X-MQ-Format"),
+                format,
                 headerInt(ctx, "X-MQ-Character-Set"),
                 headerInt(ctx, "X-MQ-Encoding"),
                 headerHex(ctx, "X-MQ-Message-Id"),
                 headerHex(ctx, "X-MQ-Correlation-Id"),
                 ctx.header("X-MQ-Reply-To-Queue"),
                 ctx.header("X-MQ-Reply-To-Queue-Manager"),
-                headerInt(ctx, "X-MQ-Priority"),
-                headerInt(ctx, "X-MQ-Persistence"),
+                priority,
+                persistence,
                 headerInt(ctx, "X-MQ-Expiry"),
                 usr);
+    }
+
+    private static boolean startsWithIgnoreCase(String name, String prefix) {
+        return name.length() > prefix.length() && name.regionMatches(true, 0, prefix, 0, prefix.length());
     }
 
     /**
@@ -639,25 +925,37 @@ public class MqApi {
         try {
             return Integer.parseInt(s.trim());
         } catch (NumberFormatException e) {
-            throw new BadInput(name + " должен быть числом, получено: " + s);
+            throw new BadInput(name + " must be a number, got: " + s);
         }
     }
 
     private static byte[] headerHex(Context ctx, String name) {
         String s = ctx.header(name);
         if (s == null || s.isBlank()) return null;
+        String trimmed = s.trim();
+        if (trimmed.length() > MAX_ID_HEX_CHARS) {
+            // молча обрезать нельзя: клиент получил бы 201 с идентификатором, о котором не просил
+            throw new BadInput(name + ": at most " + MAX_ID_HEX_CHARS + " hex characters (24 bytes), got "
+                    + trimmed.length());
+        }
         try {
-            return Messages.fromHex(s);
+            return Messages.fromHex(trimmed);
         } catch (IllegalArgumentException e) {
-            throw new BadInput(name + " должен быть hex-строкой, получено: " + s);
+            throw new BadInput(name + " must be a hex string, got: " + s);
         }
     }
 
-    private static byte[] parseId(String s) {
+    private static byte[] parseId(String s, String what) {
+        String trimmed = s == null ? "" : s.trim();
+        if (trimmed.length() > MAX_ID_HEX_CHARS) {
+            throw new BadInput(what + ": at most " + MAX_ID_HEX_CHARS + " hex characters (24 bytes), got "
+                    + trimmed.length());
+        }
         try {
-            return Messages.padId(Messages.fromHex(s));
+            return Messages.padId(Messages.fromHex(trimmed));
         } catch (IllegalArgumentException e) {
-            throw new BadInput("messageId в URL должен быть hex-строкой (до 48 символов), получено: " + s);
+            throw new BadInput(what + " must be a hex string of up to " + MAX_ID_HEX_CHARS
+                    + " characters, got: " + s);
         }
     }
 
@@ -674,7 +972,8 @@ public class MqApi {
             case "REQUEST" -> MQConstants.MQMT_REQUEST;
             case "REPLY" -> MQConstants.MQMT_REPLY;
             case "REPORT" -> MQConstants.MQMT_REPORT;
-            default -> throw new BadInput("X-MQ-Message-Type: ожидается DATAGRAM/REQUEST/REPLY/REPORT или число, получено: " + s);
+            default -> throw new BadInput(
+                    "X-MQ-Message-Type must be DATAGRAM, REQUEST, REPLY, REPORT or a number, got: " + s);
         };
     }
 
@@ -695,15 +994,28 @@ public class MqApi {
         try {
             v = Integer.parseInt(s.trim());
         } catch (NumberFormatException e) {
-            throw new BadInput(name + " должен быть числом, получено: " + s);
+            throw new BadInput(name + " must be a number, got: " + s);
         }
-        if (v < min || v > max) throw new BadInput(name + " должен быть в диапазоне " + min + ".." + max);
+        if (v < min || v > max) throw new BadInput(name + " must be between " + min + " and " + max + ", got: " + v);
         return v;
+    }
+
+    /** Строгий разбор булева параметра: ?raw=1 не должен молча означать false. */
+    private static boolean boolQuery(Context ctx, String name) {
+        String s = ctx.queryParam(name);
+        if (s == null) return false;
+        String v = s.trim().toLowerCase(Locale.ROOT);
+        if (v.isEmpty()) return true; // ?raw без значения — это «да»
+        return switch (v) {
+            case "true", "1", "yes" -> true;
+            case "false", "0", "no" -> false;
+            default -> throw new BadInput(name + " must be true or false, got: " + s);
+        };
     }
 
     private static String requireQuery(Context ctx, String name) {
         String s = ctx.queryParam(name);
-        if (s == null || s.isBlank()) throw new BadInput("Не задан обязательный query-параметр: " + name);
+        if (s == null || s.isBlank()) throw new BadInput("Missing required query parameter: " + name);
         return s;
     }
 
@@ -711,6 +1023,8 @@ public class MqApi {
 
     /** Одно сообщение: тело — телом HTTP-ответа, MQMD и свойства — заголовками X-MQ-*. */
     private static void respondMessage(Context ctx, StoredMessage m) {
+        boolean raw = boolQuery(ctx, "raw"); // разобрать до записи ответа, чтобы 400 не ушёл вместе с телом
+
         ctx.header("X-MQ-Message-Id", Messages.hex(m.messageId()));
         ctx.header("X-MQ-Correlation-Id", Messages.hex(m.correlationId()));
         ctx.header("X-MQ-Message-Type", messageTypeName(m.messageType()));
@@ -729,31 +1043,9 @@ public class MqApi {
         if (!m.userId().isEmpty()) ctx.header("X-MQ-User-Id", m.userId());
         if (!m.putApplicationName().isEmpty()) ctx.header("X-MQ-Put-Appl-Name", m.putApplicationName());
         if (m.bodyTruncated()) ctx.header("X-MQ-Body-Truncated", "true");
-        List<String> encodedHeaders = new ArrayList<>();
-        for (Map.Entry<String, String> e : m.properties().entrySet()) {
-            String prefix = e.getKey().contains(".") ? "X-MQ-Prop-" : USR_HEADER_PREFIX;
-            String headerName = prefix + e.getKey();
-            String value = e.getValue();
-            if (!isAscii(value)) {
-                value = java.net.URLEncoder.encode(value, StandardCharsets.UTF_8);
-                encodedHeaders.add(headerName);
-            }
-            ctx.header(headerName, value);
-        }
-        if (!encodedHeaders.isEmpty()) {
-            // маркер: значения перечисленных заголовков URL-закодированы (не-ASCII свойства)
-            ctx.header("X-MQ-Encoded-Headers", String.join(",", encodedHeaders));
-        }
-        if (!m.properties().isEmpty()) {
-            try {
-                // дублируем свойства одним JSON-заголовком: точные имена с регистром, независимо от клиента
-                ctx.header(PROPERTIES_HEADER, HEADER_JSON.writeValueAsString(m.properties()));
-            } catch (JsonProcessingException ignored) {
-                // Map<String,String> сериализуется всегда; X-MQ-Usr-* заголовки уже выставлены
-            }
-        }
+        writePropertyHeaders(ctx, m.properties());
 
-        if ("true".equalsIgnoreCase(ctx.queryParam("raw"))) {
+        if (raw) {
             ctx.contentType("application/octet-stream");
             ctx.result(m.body());
             return;
@@ -765,6 +1057,49 @@ public class MqApi {
         } else {
             ctx.contentType(sniffContentType(text) + "; charset=utf-8");
             ctx.result(text);
+        }
+    }
+
+    /**
+     * Свойства в заголовках ответа: поштучно (X-MQ-Usr-* / X-MQ-Prop-*) плюс целиком в X-MQ-Properties.
+     * Оба набора вместе не должны выбить лимит заголовков — при перерасходе деградируем предсказуемо
+     * и помечаем это X-MQ-Properties-Omitted; полный набор всегда доступен в browse (JSON-тело).
+     */
+    private static void writePropertyHeaders(Context ctx, Map<String, String> properties) {
+        if (properties.isEmpty()) return;
+
+        String json;
+        try {
+            json = HEADER_JSON.writeValueAsString(properties);
+        } catch (JsonProcessingException e) {
+            json = null; // Map<String,String> сериализуется всегда; ветка ради полноты
+        }
+
+        Map<String, String> perProperty = new LinkedHashMap<>();
+        List<String> encoded = new ArrayList<>();
+        int perPropertySize = 0;
+        for (Map.Entry<String, String> e : properties.entrySet()) {
+            String headerName = (e.getKey().contains(".") ? PROP_HEADER_PREFIX : USR_HEADER_PREFIX) + e.getKey();
+            String value = e.getValue();
+            if (!isAscii(value)) {
+                value = URLEncoder.encode(value, StandardCharsets.UTF_8);
+                encoded.add(headerName);
+            }
+            perProperty.put(headerName, value);
+            perPropertySize += headerName.length() + value.length() + 4;
+        }
+
+        int jsonSize = json == null ? 0 : PROPERTIES_HEADER.length() + json.length() + 4;
+        if (json != null && jsonSize + perPropertySize <= PROPERTY_HEADER_BUDGET) {
+            perProperty.forEach(ctx::header);
+            if (!encoded.isEmpty()) ctx.header("X-MQ-Encoded-Headers", String.join(",", encoded));
+            ctx.header(PROPERTIES_HEADER, json);
+        } else if (json != null && jsonSize <= PROPERTY_HEADER_BUDGET) {
+            ctx.header(PROPERTIES_HEADER, json);
+            ctx.header("X-MQ-Properties-Omitted", "per-property headers omitted (header budget)");
+        } else {
+            ctx.header("X-MQ-Properties-Omitted",
+                    "all property headers omitted (header budget); use GET /queues/{queue}/messages");
         }
     }
 
@@ -834,6 +1169,11 @@ public class MqApi {
             // 2142 — пользователь прислал битый заголовок (X-MQ-Format: MQHRF2 с телом без валидного RFH2)
             case MQConstants.MQRC_OBJECT_TYPE_ERROR, MQConstants.MQRC_OPTION_NOT_VALID_FOR_TYPE,
                     MQConstants.MQRC_SELECTOR_NOT_FOR_TYPE, MQConstants.MQRC_HEADER_ERROR -> HttpStatus.BAD_REQUEST;
+            // невалидные MQMD-поля в X-MQ-* заголовках: виноват запрос, а не сервис
+            case MQConstants.MQRC_MISSING_REPLY_TO_Q, MQConstants.MQRC_PRIORITY_ERROR,
+                    MQConstants.MQRC_PERSISTENCE_ERROR, MQConstants.MQRC_FORMAT_ERROR,
+                    MQConstants.MQRC_EXPIRY_ERROR, MQConstants.MQRC_MSG_TYPE_ERROR,
+                    MQConstants.MQRC_MD_ERROR, MQConstants.MQRC_SOURCE_CCSID_ERROR -> HttpStatus.BAD_REQUEST;
             case MQConstants.MQRC_Q_MGR_NOT_AVAILABLE, MQConstants.MQRC_Q_MGR_NAME_ERROR,
                     MQConstants.MQRC_CONNECTION_BROKEN, MQConstants.MQRC_HOST_NOT_AVAILABLE,
                     MQConstants.MQRC_CHANNEL_NOT_AVAILABLE, MQConstants.MQRC_UNKNOWN_CHANNEL_NAME ->
@@ -850,14 +1190,24 @@ public class MqApi {
         }
     }
 
-    public record BrowseResponse(String queue, int depth, int returned, boolean moreAvailable,
-                                 List<MessageSummary> messages) {}
+    public record HealthResponse(String status, String qmgr, String host, String version) {}
+
+    public record BrowseResponse(
+            String queue,
+            int depth,
+            int returned,
+            boolean moreAvailable,
+            /** MsgId для параметра after следующей страницы; null, когда продолжения нет. */
+            String nextAfter,
+            List<MessageSummary> messages) {}
 
     public record MessageSummary(
             String messageId,
             String correlationId,
             String messageType,
-            String format,
+            /** Формат MQMD на проводе (MQHRF2/MQDEAD/MQSTR) — то же, что заголовок X-MQ-Mqmd-Format. */
+            String mqmdFormat,
+            /** Формат тела после снятия заголовков — то же, что заголовок X-MQ-Format. */
             String bodyFormat,
             int characterSet,
             int encoding,

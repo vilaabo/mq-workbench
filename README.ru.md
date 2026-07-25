@@ -5,9 +5,9 @@
 
 [English](README.md) | **Русский**
 
-HTTP-верстак для очередей **IBM MQ**: browse, put, get, purge и синхронный запрос-ответ — из Postman, curl или любого HTTP-клиента, на любой ОС. Кроссплатформенная альтернатива классической Windows-утилите RFHUtil.
+HTTP-верстак для очередей **IBM MQ**: browse, put, get, purge, синхронный запрос-ответ и заглушки интеграций на WireMock — из Postman, curl или любого HTTP-клиента, на любой ОС. Кроссплатформенная альтернатива классической Windows-утилите RFHUtil.
 
-Философия API: **тело сообщения = HTTP-тело** (JSON, XML, бинарь — как есть), **метаданные (MQMD, RFH2) = HTTP-заголовки `X-MQ-*`**.
+Правило API умещается в строчку: **тело сообщения = HTTP-тело** (JSON, XML, бинарь — как есть), **метаданные MQMD и RFH2 = HTTP-заголовки `X-MQ-*`**.
 
 ```mermaid
 flowchart LR
@@ -33,201 +33,311 @@ flowchart LR
     REP --> SUT
 ```
 
+> [!WARNING]
+> **Аутентификации нет.** Любой, кто дотянется до HTTP-порта, сможет читать, писать и **необратимо очищать** все очереди, доступные заданному пользователю MQ. Это инструмент для тестирования: держите его в доверенной сети, не выставляйте в интернет и подключайте только к тестовым менеджерам очередей.
+
 ## Возможности
 
-- Browse очередей без удаления сообщений, со свойствами RFH2/JMS и превью тел
-- Отправка с полным контролем MQMD и usr-свойствами RFH2 (`X-MQ-Usr-*` / `X-MQ-Properties`)
-- Чтение или удаление одного сообщения по MsgId; очистка очереди без выкачивания тел по сети
-- **`POST /rpc`** — полный round-trip запрос-ответ одним HTTP-вызовом: put в очередь запросов, ожидание скоррелированного ответа
-- Разбор цепочек заголовков: RFH2 (включая RFH2→RFH2) и MQDLH (в dead-letter очереди видна причина как `dlh.Reason`)
-- Stateless: соединение с MQ на каждый запрос — обрыв сети или рестарт менеджера очередей не требуют рестарта сервиса
+- **Browse** очередей без удаления сообщений — поля MQMD, свойства RFH2/JMS и превью тел, с постраничным обходом глубоких очередей
+- **Отправка** с полным контролем MQMD и свойствами RFH2 (`X-MQ-Usr-*`, `X-MQ-Prop-*` или `X-MQ-Properties`)
+- **Чтение или изъятие** одного сообщения по MsgId; **очистка** очереди без выкачивания тел по сети
+- **`POST /rpc`** — полный round-trip запрос-ответ одним HTTP-вызовом: положить и дождаться скоррелированного ответа
+- **Респондеры** — фоновые слушатели, превращающие WireMock в полноценную заглушку MQ-интеграции
+- Разбор цепочек заголовков: RFH2 (включая RFH2→RFH2) и MQDLH, поэтому в dead-letter очереди видна причина как `dlh.Reason`
+- Stateless: соединение с MQ на каждый запрос — обрывы сети и рестарты менеджера очередей не требуют рестарта сервиса
 - Ошибки MQ маппятся на честные HTTP-статусы с символьными именами кодов (`MQRC_UNKNOWN_OBJECT_NAME` → 404)
-- **Swagger UI** на `/swagger` (спека OpenAPI 3.0 — на `/openapi.json`) — можно смотреть и дёргать все эндпоинты прямо из браузера
-- **WireMock-респондеры** (`/responders`) — фоновые слушатели, превращающие WireMock в полноценную заглушку MQ-интеграций: запрос из очереди → стаб по свойству `usr.operation` → ответ стаба в очередь ответов с корреляцией
+- **Swagger UI** на `/swagger`, спека OpenAPI 3.0 на `/openapi.json`
 
 ## Быстрый старт
 
-Нужен JDK 21.
+Требуется **JDK 21** (для запуска jar) и доступный менеджер очередей IBM MQ. Docker нужен только для e2e-наборов.
+
+Скачайте `mq-workbench.jar` из [релизов](https://github.com/vilaabo/mq-workbench/releases) или соберите сами:
 
 ```bash
-./gradlew shadowJar
-java -jar app/build/libs/mq-workbench.jar \
+./gradlew shadowJar    # -> app/build/libs/mq-workbench.jar
+```
+
+```bash
+java -jar mq-workbench.jar \
   --host=localhost --port=1414 \
   --channel=DEV.APP.SVRCONN --qmgr=QM1 \
   --user=app --password=passw0rd
 ```
 
-Источники конфигурации в порядке приоритета: CLI-аргументы → переменные окружения → файл `.env` в рабочей директории (см. [.env.example](.env.example)):
+Положить сообщение и прочитать его обратно:
 
-| CLI | Переменная | Обязательный | Дефолт | Описание |
+```bash
+curl -X POST http://localhost:8080/queues/DEV.QUEUE.1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'X-MQ-Properties: {"operation":"CreateOrder"}' \
+  -d '{"orderId": 42}'
+
+curl http://localhost:8080/queues/DEV.QUEUE.1/messages
+```
+
+Дальше открывайте **http://localhost:8080/swagger** — там весь остальной API.
+
+### Конфигурация
+
+Источники в порядке приоритета: аргументы командной строки → переменные окружения → файл `.env` в рабочей директории (см. [.env.example](.env.example)).
+
+| Аргумент | Переменная | Обязательный | По умолчанию | Назначение |
 |---|---|---|---|---|
 | `--host` | `MQ_HOST` | да | — | Хост менеджера очередей |
 | `--port` | `MQ_PORT` | да | — | Порт listener-а |
-| `--channel` | `MQ_CHANNEL` | да | — | Server connection channel |
+| `--channel` | `MQ_CHANNEL` | да | — | Канал подключения (server connection channel) |
 | `--qmgr` | `MQ_QMGR` | да | — | Имя менеджера очередей |
-| `--user` | `MQ_USER` | нет | — | Пользователь (включает MQCSP-аутентификацию) |
-| `--password` | `MQ_PASSWORD` | нет | — | Пароль |
-| `--api-port` | `API_PORT` | нет | `8080` | Порт HTTP API |
+| `--user` | `MQ_USER` | нет | — | Пользователь MQ; если задан, включается аутентификация MQCSP |
+| `--password` | `MQ_PASSWORD` | нет | — | Пароль MQ |
+| `--api-port` | `API_PORT` | нет | `8080` | Порт, на котором слушает HTTP API |
+| `--responders` | `RESPONDERS_FILE` | нет | — | JSON-файл с респондерами, которые нужно поднять автоматически |
 
 ## API
 
-Интерактивная документация: **`/swagger`** (Swagger UI, генерируется из аннотаций `@OpenApi` при сборке; машиночитаемая спека — `/openapi.json`).
+Интерактивная документация: **`/swagger`** — генерируется из аннотаций при сборке, поэтому не может разойтись с кодом. Машиночитаемая спека: `/openapi.json`.
 
 ### GET /health
 
-Проверка соединения с MQ. `200 {"status":"ok",...}` либо `502` с кодом MQ-ошибки.
+Открывает и сразу закрывает соединение с менеджером очередей. `200` с `{"status","qmgr","host","version"}` либо `403` / `502` / `500` с именем кода MQ.
 
 ### GET /queues/{queue}
 
-Атрибуты очереди: `depth`, `maxDepth`, `maxMessageLength`, `openInputCount`, `openOutputCount`, `getInhibited`, `putInhibited`.
+Атрибуты очереди: `depth`, `maxDepth`, `maxMessageLength`, `openInputCount`, `openOutputCount`, `getInhibited`, `putInhibited`. Только локальные очереди — удалённые и алиасы опросить нельзя, для них будет `400`.
 
 ### GET /queues/{queue}/messages?limit=200
 
-Browse без удаления. Возвращает `queue`, `depth`, `returned`, `moreAvailable` и `messages[]` — MQMD-поля, `properties` и `bodyPreview` (первые 2000 символов текста; для бинарных тел — `null`).
+Просмотр без удаления. Возвращает `queue`, `depth`, `returned`, `moreAvailable`, `nextAfter` и `messages[]`.
 
-Тела ограничены 256 КБ на сообщение (флаг `bodyTruncated`) и 64 МБ на ответ — глубокая очередь не положит сервис. Полное тело отдаёт единичный GET.
+По каждому сообщению: поля MQMD, `properties` и `bodyPreview` (первые 2000 символов текста; `null` для бинарных тел). Полей формата два — они соответствуют двум заголовкам ответа при чтении одного сообщения:
+
+| Поле | Заголовок | Что означает |
+|---|---|---|
+| `mqmdFormat` | `X-MQ-Mqmd-Format` | Формат на проводе: `MQHRF2`, если сообщение несёт RFH2, `MQDEAD` в dead-letter очереди |
+| `bodyFormat` | `X-MQ-Format` | Формат самого тела после снятия заголовков, например `MQSTR` |
+
+Тела ограничены 256 КБ на сообщение (флаг `bodyTruncated`) и 64 МБ на ответ; полное тело отдаёт эндпоинт одного сообщения. `limit` — от 1 до 1000, по умолчанию 200.
+
+Порядок сообщений — тот, в котором их отдаёт MQ: при стандартном `MSGDLVSQ(PRIORITY)` сначала идут приоритетные, а не те, что положили раньше.
+
+**Постраничный обход.** Пока `moreAvailable` равно true, повторяйте запрос с `after=<nextAfter>`:
+
+```bash
+curl 'http://localhost:8080/queues/DEV.QUEUE.1/messages?limit=100'
+curl 'http://localhost:8080/queues/DEV.QUEUE.1/messages?limit=100&after=414D5120...'
+```
+
+Если сообщение из `after` за это время забрали, ответ будет `404` — начните обход заново.
 
 ### GET /queues/{queue}/messages/{msgId}
 
-Одно сообщение по MsgId (hex), **без удаления**. Тело сообщения — телом ответа (текст перекодируется в UTF-8, `Content-Type` определяется по содержимому; бинарь — `application/octet-stream`; `?raw=true` — без перекодировки). Метаданные — в заголовках ответа:
+Одно сообщение по MsgId (hex), **без удаления**. Тело сообщения возвращается телом ответа: текст перекодируется в UTF-8, `Content-Type` определяется по содержимому; бинарь приходит как `application/octet-stream`. С `?raw=true` отдаются байты ровно как в очереди.
+
+Метаданные приходят заголовками ответа — теми же именами, что принимает POST, поэтому копирование заголовков воспроизводит сообщение:
 
 ```
 X-MQ-Message-Id, X-MQ-Correlation-Id, X-MQ-Message-Type, X-MQ-Format (формат тела),
 X-MQ-Mqmd-Format, X-MQ-Character-Set, X-MQ-Encoding, X-MQ-Priority, X-MQ-Persistence,
 X-MQ-Expiry, X-MQ-Put-DateTime, X-MQ-Reply-To-Queue, X-MQ-Reply-To-Queue-Manager,
-X-MQ-User-Id, X-MQ-Put-Appl-Name, X-MQ-Usr-<имя> (каждое usr-свойство),
-X-MQ-Properties (все свойства одним JSON-объектом)
+X-MQ-User-Id, X-MQ-Put-Appl-Name, X-MQ-Body-Truncated,
+X-MQ-Usr-<имя>           по одному на свойство папки usr
+X-MQ-Prop-<папка.имя>    по одному на свойство прочих папок (jms.*, mcd.*, dlh.*)
+X-MQ-Properties          все свойства одним JSON-объектом, имена с точным регистром
+X-MQ-Encoded-Headers     какие значения заголовков URL-закодированы (не-ASCII)
+X-MQ-Properties-Omitted  появляется, если свойства не поместились в бюджет заголовков
 ```
 
 ### DELETE /queues/{queue}/messages/{msgId}
 
-То же самое, но сообщение **забирается из очереди** (destructive get). Ответ — само сообщение.
+То же самое, но сообщение **забирается** из очереди (destructive get). Ответ — само сообщение, так что ничего не теряется.
 
 ### POST /queues/{queue}/messages
 
-Положить сообщение. Тело запроса → тело сообщения:
+Положить сообщение. Тело запроса становится телом сообщения:
 
-- текст (JSON/XML/plain) перекодируется из кодировки запроса в целевой CCSID (`X-MQ-Character-Set`, дефолт 1208 = UTF-8);
-- `Content-Type: application/octet-stream` или `X-MQ-Format: NONE` — байты уходят как есть.
+- текст (JSON/XML/plain) перекодируется из кодировки запроса в целевой CCSID (`X-MQ-Character-Set`, по умолчанию 1208 = UTF-8);
+- при `Content-Type: application/octet-stream` или `X-MQ-Format: NONE` байты уходят нетронутыми.
 
-Опциональные заголовки:
-
-| Заголовок | Значение | Дефолт |
+| Заголовок | Значение | По умолчанию |
 |---|---|---|
-| `X-MQ-Message-Type` | `DATAGRAM` / `REQUEST` / `REPLY` / `REPORT` или число | `DATAGRAM` |
-| `X-MQ-Format` | формат **тела** (до 8 символов, `NONE` = бинарь) | `MQSTR` |
+| `X-MQ-Message-Type` | `DATAGRAM` / `REQUEST` / `REPLY` / `REPORT` либо число | `DATAGRAM` |
+| `X-MQ-Format` | формат **тела**, до 8 символов (`NONE` = бинарь) | `MQSTR` |
 | `X-MQ-Character-Set` | CCSID тела | `1208` |
 | `X-MQ-Encoding` | MQMD Encoding | платформенный |
-| `X-MQ-Message-Id` / `X-MQ-Correlation-Id` | hex до 48 символов (дополняется нулями до 24 байт) | генерирует MQ / нули |
+| `X-MQ-Message-Id` / `X-MQ-Correlation-Id` | hex, до 48 символов (24 байта) | генерирует MQ / нули |
 | `X-MQ-Reply-To-Queue` / `X-MQ-Reply-To-Queue-Manager` | строка | пусто |
-| `X-MQ-Priority` | 0–9 | из очереди |
-| `X-MQ-Persistence` | 0 / 1 / 2 | из очереди |
-| `X-MQ-Expiry` | десятые доли секунды, `-1` = безлимит | `-1` |
-| `X-MQ-Usr-<имя>` | usr-свойство RFH2 | — |
-| `X-MQ-Properties` | usr-свойства одним JSON-объектом | — |
+| `X-MQ-Priority` | 0–9 | из определения очереди |
+| `X-MQ-Persistence` | 0 / 1 / 2 | из определения очереди |
+| `X-MQ-Expiry` | десятые доли секунды, `-1` = без ограничения | `-1` |
+| `X-MQ-Usr-<имя>` | одно свойство папки usr | — |
+| `X-MQ-Prop-<папка.имя>` | одно свойство другой папки RFH2 | — |
+| `X-MQ-Properties` | все свойства одним JSON-объектом | — |
 
-Ответ `201`: `{"queue","messageId","correlationId"}`.
+Ответ `201` с `{"queue","messageId","correlationId"}` и заголовком `Location`, указывающим на новое сообщение.
 
-Замечание: MQ сам отклоняет `X-MQ-Message-Type: REQUEST` без `X-MQ-Reply-To-Queue` (RC 2027 `MQRC_MISSING_REPLY_TO_Q`).
+`X-MQ-Message-Type: REQUEST` без `X-MQ-Reply-To-Queue` отвергает сам MQ — сервис возвращает это как `400` с `MQRC_MISSING_REPLY_TO_Q`.
 
 ### DELETE /queues/{queue}/messages
 
-Очистить очередь. Тела сообщений **не передаются по сети** (truncated get с нулевым буфером) — очистка десятков тысяч сообщений занимает секунды. Ответ: `{"queue","purged","remaining"}`.
+Очистить очередь — **необратимая операция**. Тела по сети не передаются (truncated get с нулевым буфером), поэтому очистка десятков тысяч сообщений занимает секунды. Ответ: `{"queue","purged","remaining"}`, где `remaining` — то, что успели положить во время очистки.
 
 ### POST /rpc?requestQueue=A&replyQueue=B&timeoutSeconds=30&correlation=msgId
 
-Синхронный запрос-ответ одним вызовом — для интеграций, которые читают запрос из одной очереди и кладут ответ в другую:
+Синхронный запрос-ответ одним вызовом — для интеграций, которые читают запрос из одной очереди и отвечают в другую:
 
-1. Тело и `X-MQ-*` заголовки (как в POST) уходят сообщением в `requestQueue`; `ReplyToQ` автоматически = `replyQueue`, тип по умолчанию `REQUEST`.
-2. Сервис ждёт (до `timeoutSeconds`, максимум 300) сообщение в `replyQueue` с подходящим `CorrelId` и возвращает его как единичный GET (+ заголовок `X-MQ-Request-Message-Id`).
+1. Тело и заголовки `X-MQ-*` (в точности как в POST) уходят в `requestQueue`; `ReplyToQ` автоматически ставится равным `replyQueue`, тип сообщения по умолчанию `REQUEST`.
+2. Сервис ждёт ответ на `replyQueue` до `timeoutSeconds` (1..300, по умолчанию 30) и возвращает его так же, как чтение одного сообщения, плюс заголовок `X-MQ-Request-Message-Id`.
 
-`correlation=msgId` (дефолт, стандарт MQ) — ответ ищется по `CorrelId = MsgId запроса`; `correlation=corrId` (passthrough) — по `CorrelId = CorrelId запроса` (обязателен `X-MQ-Correlation-Id`; запрос уходит с `MQRO_PASS_CORREL_ID`, чтобы report-honoring респондеры ответили правильно).
+`correlation=msgId` (по умолчанию, стандарт MQ) ищет ответ по `CorrelId = MsgId запроса`. `correlation=corrId` (passthrough) — по `CorrelId = CorrelId запроса`; такой режим требует `X-MQ-Correlation-Id` и отправляет запрос с флагом `MQRO_PASS_CORREL_ID`, чтобы интеграции, соблюдающие MQMD Report, ответили как надо.
 
-Таймаут → `504`; сам запрос к этому моменту уже лежит в `requestQueue` (его MsgId — в `X-MQ-Request-Message-Id`).
+При таймауте возвращается `504`, но запрос уже лежит в очереди, и ответ можно забрать позже: MsgId запроса — в `X-MQ-Request-Message-Id`, ожидавшийся CorrelId — в `X-MQ-Correlation-Id`.
+
+```bash
+curl -X POST 'http://localhost:8080/rpc?requestQueue=APP.REQUEST.Q&replyQueue=APP.REPLY.Q' \
+  -H 'Content-Type: application/json' \
+  -H 'X-MQ-Properties: {"operation":"CreateOrder"}' \
+  -d '{"customer":"ACME","amount":150300}'
+```
 
 ## Респондеры: заглушки MQ-интеграций через WireMock
 
 Респондер — фоновый слушатель, изображающий интеграцию, которая общается через очереди:
 
 ```
-запрос интеграции → requestQueue → [респондер] → POST {wiremockUrl}/mq/{operation} → стаб WireMock
-очередь ответов ← ответ с корреляцией ← тело ответа стаба
+запрос → requestQueue → [респондер] → POST {wiremockUrl}/mq/{operation} → стаб WireMock
+очередь ответов ← ответное сообщение с корреляцией ← тело ответа стаба
 ```
 
 ```bash
 curl -X POST http://localhost:8080/responders -H 'Content-Type: application/json' -d '{
-  "name": "orders",
+  "name": "orders-stub",
   "requestQueue": "APP.REQUEST.Q",
   "replyQueue": "APP.REPLY.Q",
-  "wiremockUrl": "http://wiremock:8080"
+  "wiremockUrl": "http://localhost:8888"
 }'
 ```
 
-| Поле | Дефолт | Смысл |
-|---|---|---|
-| `name` | — | Уникальное имя респондера |
-| `requestQueue` | — | Слушаемая очередь |
-| `replyQueue` | — | Очередь ответов по умолчанию (MQMD `ReplyToQ` запроса главнее, если задан) |
-| `wiremockUrl` | — | Базовый URL WireMock |
-| `pathTemplate` | `/mq/{operation}` | Путь стаба; `{operation}` = значение свойства операции |
-| `operationProperty` | `operation` | Какое usr-свойство маршрутизирует на стаб |
-| `correlation` | `auto` | `auto` уважает MQMD Report-флаги запроса (как MQReply в IIB/ACE); `msgId` — CorrelId ответа := MsgId запроса; `corrId` — passthrough |
-| `wiremockTimeoutSeconds` | `10` | HTTP-таймаут похода в стаб |
-| `useRequestReplyToQueue` | `true` | Предпочитать `ReplyToQ` запроса перед `replyQueue` |
+| Поле | Обязательное | По умолчанию | Назначение |
+|---|---|---|---|
+| `name` | да | — | Уникальное имя; оно же идентификатор в `/responders/{name}` |
+| `requestQueue` | да | — | Очередь, которую слушает респондер |
+| `wiremockUrl` | да | — | Базовый URL WireMock (схема и хост обязательны) |
+| `replyQueue` | нет | — | Очередь ответов на случай, когда в запросе нет MQMD `ReplyToQ` |
+| `pathTemplate` | нет | `/mq/{operation}` | Путь стаба; `{operation}` подставляется |
+| `operationProperty` | нет | `operation` | Какое свойство RFH2 выбирает стаб |
+| `correlation` | нет | `auto` | `auto` соблюдает флаги MQMD Report из запроса (как узел MQReply в IIB/ACE); `msgId` — CorrelId ответа := MsgId запроса; `corrId` — passthrough |
+| `wiremockTimeoutSeconds` | нет | `10` | Таймаут HTTP-вызова стаба, 1..120 |
+| `useRequestReplyToQueue` | нет | `true` | Предпочитать `ReplyToQ` запроса очереди `replyQueue` |
 
-В WireMock уходит тело сообщения как есть плюс заголовки `X-MQ-Operation`, `X-MQ-Properties`, `X-MQ-Message-Id`, `X-MQ-Correlation-Id` — стабы матчатся по URL, заголовку или телу. Стаб управляет метаданными ответа через свои HTTP-заголовки (`X-MQ-Properties`, `X-MQ-Format`, `X-MQ-Character-Set`, `X-MQ-Message-Type`, `X-MQ-Expiry`). **HTTP 204** от стаба = «промолчать» (негативный сценарий «система не ответила»); не-2xx считается ошибкой в статистике, ответ не отправляется.
+Ответ отправляется на пару (`ReplyToQ`, `ReplyToQMgr`), поэтому запрос-ответ между разными менеджерами очередей тоже работает.
 
-`GET /responders` — живая статистика: state (`RUNNING`/`RECONNECTING`), `received`, `replied`, `silenced`, `errors`, `lastError`. Респондеры переживают рестарт менеджера очередей (автопереподключение с бэкоффом), но живут в памяти процесса — для автостарта после рестарта сервиса передай `--responders=file.json` (или `RESPONDERS_FILE`) с массивом таких же конфигов.
+**Матчинг стабов.** В WireMock уходит тело сообщения плюс заголовки `X-MQ-Operation`, `X-MQ-Properties`, `X-MQ-Message-Id` и `X-MQ-Correlation-Id` — стабы можно матчить по URL, заголовку или телу. Текстовые тела перед вызовом перекодируются в UTF-8, поэтому матчеры по телу работают для сообщений в любом CCSID.
 
-## RFH2 и свойства сообщений (usr.*)
+**Управление ответом.** Метаданные ответа стаб задаёт своими HTTP-заголовками: `X-MQ-Properties`, `X-MQ-Format`, `X-MQ-Character-Set`, `X-MQ-Message-Type`, `X-MQ-Expiry`. **HTTP 204 означает «промолчать»** — интеграция не отвечает вовсе, и так проверяется обработка таймаутов в тестируемой системе. Любой ответ не-2xx считается ошибкой в статистике, ответ при этом не отправляется.
 
-- **Чтение**: свойства сообщений принудительно материализуются как RFH2 (`MQGMO_PROPERTIES_FORCE_MQRFH2`) и разбираются сервисом — независимо от того, положены они JMS-приложением, IIB/ACE или физическим RFH2. Поля папки `usr` отдаются под своими именами (`operation`), поля других папок — с префиксом (`jms.Dst`). Формат/CCSID/encoding тела берутся из RFH2, тело отдаётся уже без заголовка.
-- **Запись**: любой заголовок `X-MQ-Usr-<имя>` и/или `X-MQ-Properties: {"имя":"значение"}` добавляет сообщению RFH2 с usr-папкой. Ключи с точкой (`jms.Dst`) раскладываются обратно в родные папки — реплей сбраузенного сообщения сохраняет структуру.
-- **Регистр**: имена свойств в MQ регистрозависимы (`operation` ≠ `Operation`), а имена HTTP-заголовков — нет, и некоторые клиенты их нормализуют (Python `urllib` превратит `X-MQ-Usr-operation` в `X-Mq-Usr-Operation`). Postman и curl регистр сохраняют. Если регистр критичен — используйте `X-MQ-Properties`: JSON в **значении** заголовка выживает всегда.
-- Не-ASCII значения свойств в заголовках ответа URL-кодируются; какие именно — перечислено в `X-MQ-Encoded-Headers`.
+**Управление респондерами.**
+
+| Эндпоинт | Что делает |
+|---|---|
+| `POST /responders` | Создать и запустить; `201` с `Location` |
+| `GET /responders` | Список всех с живой статистикой |
+| `GET /responders/{name}` | Статус одного |
+| `DELETE /responders/{name}` | Остановить и удалить; возвращает итоговую статистику |
+
+Статистика по каждому респондеру: `state` (`STARTING` → `RUNNING`, `RECONNECTING` пока менеджер очередей недоступен, `STOPPED` после удаления), `received`, `replied`, `silenced` (стаб ответил 204), `errors` и `lastError`.
+
+`DELETE` отвечает только после фактической остановки слушателя, поэтому пересоздание респондера с тем же именем никогда не оставит двух конкурентов на одной очереди.
+
+Респондеры переживают рестарт менеджера очередей (автоматическое переподключение с нарастающей паузой), но живут в памяти процесса. Чтобы они поднимались вместе с сервисом, передайте `--responders=file.json` (или `RESPONDERS_FILE`) с массивом таких же объектов конфигурации; битая запись пропускается с записью в лог и не мешает остальным.
+
+## RFH2 и свойства сообщений
+
+- **Чтение.** Свойства принудительно материализуются как RFH2 (`MQGMO_PROPERTIES_FORCE_MQRFH2`) и разбираются сервисом — независимо от того, выставило их JMS-приложение, IIB/ACE или они пришли физическим заголовком RFH2. Поля папки `usr` сохраняют свои имена (`operation`), поля прочих папок получают префикс папки (`jms.Dst`). Формат тела, CCSID и кодировка берутся из RFH2, а тело отдаётся уже без заголовка.
+- **Запись.** `X-MQ-Usr-<имя>`, `X-MQ-Prop-<папка.имя>` и `X-MQ-Properties` наполняют один и тот же набор; при конфликте побеждает `X-MQ-Properties`. Ключи с точкой записываются в родные папки, поэтому повторная отправка просмотренного сообщения сохраняет раскладку по папкам. Синтетические ключи `dlh.*` (они появляются при чтении dead-letter заголовка) при записи игнорируются.
+- **Регистр.** Имена свойств в MQ регистрозависимы (`operation` ≠ `Operation`), а имена HTTP-заголовков — нет, и некоторые клиенты их нормализуют: Python `urllib` превращает `X-MQ-Usr-operation` в `X-Mq-Usr-Operation`. Postman и curl регистр сохраняют. Когда регистр важен, используйте `X-MQ-Properties`: JSON внутри **значения** заголовка не меняется никогда.
+- Не-ASCII значения свойств в заголовках ответа URL-кодируются, а `X-MQ-Encoded-Headers` перечисляет, какие именно. Если свойства не помещаются в бюджет заголовков, появляется `X-MQ-Properties-Omitted` — полный набор всегда доступен через browse, у JSON-тела такого ограничения нет.
 
 ## Маппинг ошибок
 
-Все ошибки — JSON `{"error","details","mqCompletionCode","mqReasonCode","cause"}`, где `details` — символьное имя кода.
+Все ошибки — JSON `{"error","details","mqCompletionCode","mqReasonCode","cause"}`, где `details` — символьное имя кода MQ (или обычное сообщение для ошибок ввода).
 
-| MQ reason | HTTP |
+| Ситуация | HTTP |
 |---|---|
 | 2085 нет такой очереди, 2033 нет такого сообщения | 404 |
 | 2035 нет прав | 403 |
 | 2042 занята эксклюзивно, 2016/2051 get/put запрещён, 2053 очередь полна | 409 |
 | 2030/2031/2218 сообщение больше лимита | 413 |
-| 2043/2045/2068 неподходящий тип объекта (remote/alias), 2142 битый заголовок | 400 |
-| 2009/2058/2059/2537/2538/2540 проблемы соединения/канала/QM | 502 |
-| таймаут RPC | 504 |
+| 2043/2045/2068 неподходящий тип объекта (удалённая очередь или алиас), 2142 битый заголовок | 400 |
+| 2013/2026/2027/2029/2047/2050/2110/2111 некорректное поле MQMD в заголовке `X-MQ-*` | 400 |
+| Некорректное значение параметра или заголовка (проверка до обращения к MQ) | 400 |
+| 2009/2058/2059/2537/2538/2540 проблемы соединения, канала или менеджера очередей | 502 |
+| Таймаут RPC | 504 |
+| Любой другой код возврата MQ | 500 |
+
+## Ограничения
+
+- **Нет ни аутентификации, ни TLS на стороне HTTP** — см. предупреждение выше. TLS до MQ тоже не настраивается: только обычный TCP с опциональной парой пользователь/пароль через MQCSP.
+- **Один менеджер очередей на процесс.** Для разных стендов поднимайте отдельные экземпляры.
+- Респондеры хранятся в памяти; чтобы они пережили рестарт, используйте файл респондеров.
+- Сообщения читаются и отвечаются вне syncpoint. Если сервис умрёт между чтением запроса и отправкой ответа, это сообщение потеряется — для тестового инструмента приемлемо, для продуктивного трафика нет.
+- В browse тела обрезаются до 256 КБ на сообщение; за полным телом идите в эндпоинт одного сообщения.
+- Очереди с символом `/` в имени через путь недоступны.
 
 ## Тестирование
 
-E2E-набор (43 проверки: put/browse/get/delete/purge, RFH2 usr-свойства, RPC round-trip и таймаут, бинарные тела, UTF-8/UTF-16, лимиты, коды ошибок) гоняется против IBM MQ Advanced for Developers в Docker:
+Два набора гоняются против настоящего IBM MQ (и WireMock для респондеров) — суммарно 73 проверки: put/browse/get/consume/purge, свойства RFH2 и реплей папок, постраничный обход, RPC round-trip и таймаут, бинарные тела, UTF-8/UTF-16, валидация ввода, коды ошибок, жизненный цикл и статистика респондеров.
 
 ```bash
-docker run -d --name mq --platform linux/amd64 -e LICENSE=accept -e MQ_QMGR_NAME=QM1 \
+# 1. IBM MQ Advanced for Developers (на Apple Silicon добавьте --platform linux/amd64)
+docker run -d --name mq -e LICENSE=accept -e MQ_QMGR_NAME=QM1 \
   -e MQ_APP_PASSWORD=passw0rd -p 11414:1414 icr.io/ibm-messaging/mq:latest
+
+# 2. WireMock — нужен только для набора респондеров (в этом образе есть UI на /__admin/webapp)
+docker run -d --name wiremock -p 8888:8080 holomekc/wiremock-gui:latest
+
+# 3. сам сервис
 java -jar app/build/libs/mq-workbench.jar --host=localhost --port=11414 \
   --channel=DEV.APP.SVRCONN --qmgr=QM1 --user=app --password=passw0rd --api-port=18080
+
+# 4. наборы (Python 3, только стандартная библиотека)
+python3 e2e/e2e.py
+python3 e2e/responder-e2e.py
 ```
+
+Оба скрипта читают `MQWB_URL` (по умолчанию `http://localhost:18080`) и убирают за собой. Им нужны очереди `DEV.QUEUE.1..3` — в образе для разработчиков они есть сразу.
 
 ## Планы
 
 - Блокирующее ожидание сообщения для автотестов (`GET /queues/{q}/wait?...`)
-- Фильтры browse (`?contains=`, `?property=`)
+- Фильтры в browse (`?contains=`, `?property=`)
 - Хаос-режимы респондеров (задержки, дубли ответов, битые тела)
-- Реплей из dead-letter queue
+- Реплей из dead-letter очереди (вернуть сообщение в исходную очередь назначения)
 
-## Структура
+## Участие в проекте
+
+Issues и pull request'ы приветствуются, на английском или русском. Пожалуйста, держите оба README синхронными и прогоняйте оба e2e-набора против локального менеджера очередей перед тем, как открывать PR: CI только компилирует проект, обращаться к MQ ему не к чему.
+
+## Структура проекта
 
 ```
 app/src/main/java/me/waldemar/
-├── MqApi.java               — HTTP-слой: маршруты, X-MQ-* заголовки, маппинг ошибок
-├── MqService.java           — операции: browse/get/put/purge/rpc/queueInfo
-├── Messages.java            — кодек MQMessage: MQMD, цепочки RFH2/MQDLH, кодировки
-├── MqConnectionFactory.java — соединение на каждый запрос (+ MQCSP-аутентификация)
-├── AppConfig.java           — конфиг из CLI / env / .env
-├── StoredMessage.java       — прочитанное сообщение
-├── PutOptions.java          — параметры отправки
-└── MqArgs.java              — парсер CLI-аргументов
+├── MqApi.java               HTTP-слой: маршруты, заголовки X-MQ-*, OpenAPI, маппинг ошибок
+├── MqService.java           операции с очередями: browse/get/put/purge/rpc/queueInfo
+├── Messages.java            кодек MQMessage: MQMD, цепочки RFH2/MQDLH, работа с кодировками
+├── MqConnectionFactory.java соединение на каждый запрос (+ аутентификация MQCSP)
+├── AppConfig.java           конфигурация из CLI / переменных окружения / .env
+├── MqArgs.java              разбор аргументов командной строки
+├── StoredMessage.java       разобранное сообщение
+├── PutOptions.java          параметры отправки
+├── Responder.java           фоновый слушатель: очередь -> WireMock -> ответ
+├── ResponderConfig.java     конфигурация респондера и её валидация
+├── ResponderManager.java    реестр респондеров
+└── ResponderStatus.java     конфигурация респондера + живая статистика
+e2e/
+├── e2e.py                   набор по основному API (55 проверок)
+└── responder-e2e.py         набор по респондерам (18 проверок)
 ```
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).

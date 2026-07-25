@@ -21,26 +21,26 @@ public class ResponderManager {
         this.mqFactory = mqFactory;
     }
 
-    public Responder.Status create(ResponderConfig raw) {
+    public ResponderStatus create(ResponderConfig raw) {
         ResponderConfig cfg = raw.normalized();
         cfg.validate();
         Responder responder = new Responder(cfg, mqFactory);
         if (responders.putIfAbsent(cfg.name(), responder) != null) {
-            throw new Conflict("Респондер с именем '" + cfg.name() + "' уже существует");
+            throw new Conflict("A responder named '" + cfg.name() + "' already exists");
         }
         responder.start();
         return responder.status();
     }
 
-    public List<Responder.Status> list() {
+    public List<ResponderStatus> list() {
         return responders.values().stream()
                 .map(Responder::status)
-                .sorted(Comparator.comparing(Responder.Status::name))
+                .sorted(Comparator.comparing(ResponderStatus::name))
                 .toList();
     }
 
     /** null, если респондера с таким именем нет. */
-    public Responder.Status status(String name) {
+    public ResponderStatus status(String name) {
         Responder r = responders.get(name);
         return r == null ? null : r.status();
     }
@@ -48,14 +48,15 @@ public class ResponderManager {
     /**
      * Останавливает респондера и дожидается выхода потока (до 10 с) — после ответа 200
      * очередь гарантированно свободна, и рецепт «DELETE, затем POST с новым конфигом»
-     * не оставляет двух конкурирующих слушателей.
+     * не оставляет двух конкурирующих слушателей. Возвращает финальную статистику
+     * либо null, если респондера с таким именем не было.
      */
-    public boolean delete(String name) {
+    public ResponderStatus delete(String name) {
         Responder r = responders.remove(name);
-        if (r == null) return false;
+        if (r == null) return null;
         r.stop();
         r.awaitTermination(10_000);
-        return true;
+        return r.status();
     }
 
     /** Останавливает всех (shutdown hook): сначала сигнал всем, потом короткое ожидание. */

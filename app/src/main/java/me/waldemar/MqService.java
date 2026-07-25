@@ -27,6 +27,12 @@ public class MqService {
     }
 
     public record BrowseResult(int depth, List<StoredMessage> messages, boolean moreAvailable) {}
+    /** Сообщение, на которое просили спозиционировать курсор (after), в очереди не найдено. */
+    public static class CursorNotFound extends RuntimeException {
+        CursorNotFound(String message) {
+            super(message);
+        }
+    }
     public record PutResult(byte[] messageId, byte[] correlationId) {}
     public record PurgeResult(int purged, int remaining) {}
     public record QueueInfo(int depth, int maxDepth, int maxMessageLength,
@@ -57,8 +63,12 @@ public class MqService {
         });
     }
 
-    /** Просмотр без удаления. Свойства сообщений принудительно материализуются как RFH2 и разбираются сами. */
-    public BrowseResult browse(String queueName, int limit) throws MQException, IOException {
+    /**
+     * Просмотр без удаления. Свойства сообщений принудительно материализуются как RFH2 и разбираются сами.
+     * after != null — продолжить обход после сообщения с этим MsgId (постраничность): курсор
+     * ставится на него по MQMO_MATCH_MSG_ID, само оно в выдачу не попадает.
+     */
+    public BrowseResult browse(String queueName, int limit, byte[] after) throws MQException, IOException {
         return mq.withQueueManager(qMgr -> {
             MQQueue q = qMgr.accessQueue(queueName,
                     MQConstants.MQOO_BROWSE | MQConstants.MQOO_INQUIRE | MQConstants.MQOO_FAIL_IF_QUIESCING);
@@ -68,6 +78,28 @@ public class MqService {
                 boolean first = true;
                 boolean exhausted = false;
                 long totalBytes = 0;
+
+                if (after != null) {
+                    MQGetMessageOptions position = new MQGetMessageOptions();
+                    position.options = MQConstants.MQGMO_BROWSE_FIRST
+                            | MQConstants.MQGMO_NO_WAIT
+                            | MQConstants.MQGMO_ACCEPT_TRUNCATED_MSG
+                            | MQConstants.MQGMO_FAIL_IF_QUIESCING;
+                    position.matchOptions = MQConstants.MQMO_MATCH_MSG_ID;
+                    MQMessage cursor = new MQMessage();
+                    cursor.messageId = after;
+                    try {
+                        q.get(cursor, position, 0);
+                    } catch (MQException e) {
+                        if (e.reasonCode == MQConstants.MQRC_NO_MSG_AVAILABLE) {
+                            throw new CursorNotFound("Message " + Messages.hex(after) + " is no longer in "
+                                    + queueName + " — it was consumed or expired; restart paging without 'after'");
+                        }
+                        if (e.reasonCode != MQConstants.MQRC_TRUNCATED_MSG_ACCEPTED) throw e;
+                    }
+                    first = false; // курсор уже стоит на сообщении after — дальше только BROWSE_NEXT
+                }
+
                 while (messages.size() < limit && totalBytes < BROWSE_TOTAL_CAP) {
                     MQGetMessageOptions gmo = new MQGetMessageOptions();
                     gmo.options = (first ? MQConstants.MQGMO_BROWSE_FIRST : MQConstants.MQGMO_BROWSE_NEXT)
@@ -96,8 +128,8 @@ public class MqService {
                     messages.add(parsed);
                     totalBytes += parsed.body().length;
                 }
-                boolean more = !exhausted && depth > messages.size();
-                return new BrowseResult(depth, messages, more);
+                // вышли не по «сообщения кончились» — значит остаток есть (см. nextAfter в ответе API)
+                return new BrowseResult(depth, messages, !exhausted);
             } finally {
                 closeQuietly(q);
             }

@@ -74,11 +74,11 @@ check("browse 200, depth 2", st == 200 and br["depth"] == 2 and br["returned"] =
 mp = by_id(bd, r1["messageId"])   # простое сообщение
 mr = by_id(bd, r2["messageId"])   # сообщение с RFH2
 check("browse находит оба", mp is not None and mr is not None, bd[:300])
-check("browse plain MQSTR без props", mp["format"] == "MQSTR" and mp["properties"] is None,
+check("browse plain MQSTR без props", mp["mqmdFormat"] == "MQSTR" and mp["properties"] is None,
       json.dumps(mp)[:200])
 check("browse plain preview json", mp["bodyPreview"] == '{"orderId": 42}', mp.get("bodyPreview"))
-check("browse rfh2 MQHRF2 -> MQSTR", mr["format"] == "MQHRF2" and mr["bodyFormat"] == "MQSTR",
-      f'{mr.get("format")}/{mr.get("bodyFormat")}')
+check("browse rfh2 MQHRF2 -> MQSTR", mr["mqmdFormat"] == "MQHRF2" and mr["bodyFormat"] == "MQSTR",
+      f'{mr.get("mqmdFormat")}/{mr.get("bodyFormat")}')
 check("browse rfh2 usr props (точный регистр)", mr["properties"] == {"operation": "CreateOrder", "version": "2"},
       json.dumps(mr.get("properties")))
 check("browse rfh2 body clean xml", mr["bodyPreview"] == "<req><customer>Иванов</customer></req>",
@@ -252,6 +252,68 @@ check("browse limit=2 moreAvailable", br["returned"] == 2 and br["depth"] == 5 a
       bd[:200])
 st, hd, bd = call("DELETE", "/queues/DEV.QUEUE.1/messages")
 check("purge 5", json.loads(bd)["purged"] == 5, bd[:200])
+
+# 19. Строгость ввода и безопасность путей (ревью API)
+st, hd, bd = call("DELETE", "/queues/DEV.QUEUE.1/messages/")
+check("trailing slash НЕ очищает очередь", st == 404, f"{st} {bd[:120]}")
+
+st, hd, bd = call("POST", "/queues/DEV.QUEUE.1/messages", b"{}",
+                  {"Content-Type": "application/json", "X-MQ-Priority": "42"})
+check("priority вне 0..9 -> 400", st == 400 and "0 and 9" in json.loads(bd)["details"], f"{st} {bd[:150]}")
+
+st, hd, bd = call("POST", "/queues/DEV.QUEUE.1/messages", b"{}",
+                  {"Content-Type": "application/json", "X-MQ-Message-Id": "AB" * 40})
+check("слишком длинный MsgId -> 400", st == 400, f"{st} {bd[:150]}")
+
+st, hd, bd = call("POST", "/queues/DEV.QUEUE.1/messages", b"{}",
+                  {"Content-Type": "application/json", "X-MQ-Message-Type": "REQUEST"})
+check("REQUEST без ReplyToQ -> 400 (не 500)", st == 400
+      and json.loads(bd).get("details") == "MQRC_MISSING_REPLY_TO_Q", f"{st} {bd[:150]}")
+
+# 20. Location на 201 и симметрия X-MQ-Prop-* на входе
+st, hd, bd = call("POST", "/queues/DEV.QUEUE.1/messages", b"<replay/>",
+                  {"Content-Type": "application/xml",
+                   "X-MQ-Usr-operation": "CreateOrder", "X-MQ-Prop-jms.Dst": "queue:///APP.Q"})
+loc = hget(hd, "Location")
+mid = json.loads(bd)["messageId"]
+check("201 отдаёт Location", loc == f"/queues/DEV.QUEUE.1/messages/{mid}", loc)
+st, hd, bd = call("GET", loc)
+check("Location ведёт на сообщение", st == 200 and bd.decode() == "<replay/>", f"{st} {bd[:60]}")
+props = json.loads(hget(hd, "X-MQ-Properties"))
+# urllib нормализует ИМЕНА заголовков к Title-Case (X-MQ-Prop-jms.Dst -> X-Mq-Prop-Jms.Dst),
+# поэтому сверяем регистронезависимо: проверяется приём X-MQ-Prop-*, а не сохранение регистра
+# (для точного регистра есть X-MQ-Properties — см. отдельные проверки выше)
+lower = {k.lower(): v for k, v in props.items()}
+check("X-MQ-Prop-* принимается на входе", lower.get("jms.dst") == "queue:///APP.Q"
+      and lower.get("operation") == "CreateOrder", json.dumps(props))
+
+# 21. Строгий разбор raw
+st, hd, bd = call("GET", f"/queues/DEV.QUEUE.1/messages/{mid}?raw=1")
+check("raw=1 = true", st == 200 and (hget(hd, "Content-Type") or "").startswith("application/octet-stream"),
+      f"{st} {hget(hd, 'Content-Type')}")
+st, hd, bd = call("GET", f"/queues/DEV.QUEUE.1/messages/{mid}?raw=maybe")
+check("raw=maybe -> 400", st == 400, f"{st} {bd[:120]}")
+call("DELETE", "/queues/DEV.QUEUE.1/messages")
+
+# 22. Постраничный обход через after/nextAfter
+for i in range(5):
+    call("POST", "/queues/DEV.QUEUE.1/messages", json.dumps({"n": i}).encode(),
+         {"Content-Type": "application/json"})
+seen, cursor, pages = [], None, 0
+while pages < 10:
+    pages += 1
+    path = "/queues/DEV.QUEUE.1/messages?limit=2" + (f"&after={cursor}" if cursor else "")
+    st, hd, bd = call("GET", path)
+    page = json.loads(bd)
+    seen.extend(m["messageId"] for m in page["messages"])
+    if not page["moreAvailable"]:
+        break
+    cursor = page["nextAfter"]
+check("пагинация: 5 сообщений без дублей", len(seen) == 5 and len(set(seen)) == 5, f"{len(seen)} {seen}")
+st, hd, bd = call("GET", "/queues/DEV.QUEUE.1/messages?after=" + "CD" * 24)
+check("after с чужим MsgId -> 404", st == 404, f"{st} {bd[:150]}")
+st, hd, bd = call("DELETE", "/queues/DEV.QUEUE.1/messages")
+check("purge 5 (после пагинации)", json.loads(bd)["purged"] == 5, bd[:150])
 
 print(f"\n=== {len(PASS)} passed, {len(FAIL)} failed ===")
 if FAIL:
