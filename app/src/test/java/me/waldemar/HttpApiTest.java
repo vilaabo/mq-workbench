@@ -35,7 +35,7 @@ class HttpApiTest {
     static Javalin start(String token) {
         AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, token);
         MqConnectionFactory factory = new MqConnectionFactory(cfg);
-        MqApi api = new MqApi(cfg, new MqService(factory), new ResponderManager(factory));
+        MqApi api = new MqApi(cfg, new MqService(factory), new ResponderManager(factory, null));
         return MqApi.createApp(api, new ApiSecurity(token)).start(0);
     }
 
@@ -196,6 +196,42 @@ class HttpApiTest {
                     .statusCode());
             assertEquals(400, send(app, "POST", "/responders", "{}", "Content-Type", "application/json")
                     .statusCode());
+        }
+
+        @Test
+        void responderLifecycleOverHttp() throws Exception {
+            String cfg = "{\"requestQueue\":\"APP.REQ\",\"replyQueue\":\"APP.REPLY\","
+                    + "\"wiremockUrl\":\"http://wiremock:8080\"}";
+            String json = "application/json";
+
+            // MQ недоступен — проверка очереди не мешает созданию
+            HttpResponse<String> created = send(app, "PUT", "/responders/http-demo", cfg, "Content-Type", json);
+            assertEquals(201, created.statusCode(), created.body());
+            assertEquals("/responders/http-demo", created.headers().firstValue("Location").orElse(null));
+            String startedAt = JSON.readTree(created.body()).get("startedAt").asText();
+
+            // GET-вывод отправляется обратно как есть и ничего не перезапускает
+            String current = send(app, "GET", "/responders/http-demo", null).body();
+            HttpResponse<String> same = send(app, "PUT", "/responders/http-demo", current, "Content-Type", json);
+            assertEquals(200, same.statusCode(), same.body());
+            assertEquals(startedAt, JSON.readTree(same.body()).get("startedAt").asText());
+
+            assertEquals(400, send(app, "PUT", "/responders/http-demo",
+                    "{\"name\":\"other\",\"requestQueue\":\"Q\",\"wiremockUrl\":\"http://w\"}",
+                    "Content-Type", json).statusCode());
+
+            HttpResponse<String> journal = send(app, "GET", "/responders/http-demo/journal?limit=10", null);
+            assertEquals(200, journal.statusCode());
+            assertEquals("[ ]", journal.body().trim());
+            assertEquals(400, send(app, "GET", "/responders/http-demo/journal?limit=0", null).statusCode());
+
+            assertEquals(200, send(app, "POST", "/responders/http-demo/reset", null).statusCode());
+
+            HttpResponse<String> deleted = send(app, "DELETE", "/responders/http-demo", null);
+            assertEquals(200, deleted.statusCode(), deleted.body());
+            assertEquals("STOPPED", JSON.readTree(deleted.body()).get("state").asText());
+            assertEquals(404, send(app, "GET", "/responders/http-demo/journal", null).statusCode());
+            assertEquals(404, send(app, "POST", "/responders/http-demo/reset", null).statusCode());
         }
 
         @Test

@@ -42,7 +42,7 @@ flowchart LR
 - **Put** messages with full MQMD control and RFH2 properties (`X-MQ-Usr-*`, `X-MQ-Prop-*` or `X-MQ-Properties`)
 - **Get or consume** a single message by MsgId; **purge** a queue without transferring bodies over the network
 - **`POST /rpc`** — a full request-reply round-trip in one HTTP call: put, then wait for the correlated reply
-- **Responders** — background listeners that turn WireMock into a complete MQ integration stub
+- **Responders** — background listeners that turn WireMock into a complete MQ integration stub: no lost messages, a per-message journal, idempotent `PUT`, saved across restarts
 - Unwraps header chains: RFH2 (including RFH2→RFH2) and MQDLH, so dead-letter queues show the reason as `dlh.Reason`
 - Stateless: a fresh MQ connection per request — network drops and queue manager restarts never require a service restart
 - MQ errors mapped to honest HTTP statuses with symbolic reason names (`MQRC_UNKNOWN_OBJECT_NAME` → 404)
@@ -93,7 +93,7 @@ Sources in priority order: CLI arguments → environment variables → a `.env` 
 | `--password` | `MQ_PASSWORD` | no | — | MQ password |
 | `--api-port` | `API_PORT` | no | `8080` | Port the HTTP API listens on |
 | `--api-token` | `API_TOKEN` | no | — | Access token for the HTTP API; see [Authentication](#authentication) |
-| `--responders` | `RESPONDERS_FILE` | no | — | JSON file with responders to start automatically |
+| `--responders` | `RESPONDERS_FILE` | no | — | JSON file where responders are saved and restored from on start; see [Persistence](#responders-stubbing-mq-integrations-with-wiremock) |
 
 Prefer environment variables or `.env` for `MQ_PASSWORD` and `API_TOKEN`: command-line arguments are visible to every user of the host in `ps`. Values in `.env` may be quoted (`API_TOKEN="..."`).
 
@@ -224,21 +224,22 @@ reply queue ← correlated reply message ← stub's response body
 ```
 
 ```bash
-curl -X POST http://localhost:8080/responders -H 'Content-Type: application/json' -d '{
-  "name": "orders-stub",
+curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: application/json' -d '{
   "requestQueue": "APP.REQUEST.Q",
   "replyQueue": "APP.REPLY.Q",
   "wiremockUrl": "http://localhost:8888"
 }'
 ```
 
+`PUT` creates the responder or replaces it, and is idempotent: sending the configuration it already runs with changes nothing — the listener keeps running with its statistics and journal — so test setup can call it on every run. `POST /responders` (with `name` in the body) creates only and answers `409` if the name is taken.
+
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `name` | yes | — | Unique name; also the id in `/responders/{name}` |
+| `name` | in POST | — | Unique name: latin letters, digits, `.`, `_`, `-`, up to 64 characters. In PUT it comes from the URL |
 | `requestQueue` | yes | — | Queue to listen on |
 | `wiremockUrl` | yes | — | WireMock base URL (scheme and host required) |
 | `replyQueue` | no | — | Reply queue used when the request has no MQMD `ReplyToQ` |
-| `pathTemplate` | no | `/mq/{operation}` | Stub path; `{operation}` is substituted |
+| `pathTemplate` | no | `/mq/{operation}` | Stub path; `{operation}` and `{queue}` (= `requestQueue`) are substituted |
 | `operationProperty` | no | `operation` | Which RFH2 property selects the stub |
 | `correlation` | no | `auto` | `auto` honors the request's MQMD Report flags (as MQReply does in IIB/ACE); `msgId` = reply CorrelId := request MsgId; `corrId` = passthrough |
 | `wiremockTimeoutSeconds` | no | `10` | HTTP timeout for the stub call, 1..120 |
@@ -246,24 +247,43 @@ curl -X POST http://localhost:8080/responders -H 'Content-Type: application/json
 
 Replies honor the (`ReplyToQ`, `ReplyToQMgr`) pair, so request-reply across queue managers works.
 
-**Matching stubs.** The WireMock call carries the message body plus `X-MQ-Operation`, `X-MQ-Properties`, `X-MQ-Message-Id` and `X-MQ-Correlation-Id` headers, so stubs can match on URL, header or body. Text bodies are transcoded to UTF-8 before the call, which keeps body matchers working for messages in any CCSID.
+`requestQueue` is checked when the responder is created: a typo, a missing permission or a queue that cannot be read is rejected at once (`404` / `403` / `400`). If the queue manager is down at that moment, the responder starts anyway and connects when it is back.
 
-**Controlling the reply.** The stub sets reply metadata through its own response headers: `X-MQ-Properties`, `X-MQ-Format`, `X-MQ-Character-Set`, `X-MQ-Message-Type`, `X-MQ-Expiry`. **HTTP 204 means stay silent** — the integration never answers, which is how you test timeout handling in the system under test. Any non-2xx counts as an error in the statistics and no reply is sent.
+**Matching stubs.** The WireMock call carries the message body plus headers `X-MQ-Operation`, `X-MQ-Queue`, `X-MQ-Message-Id`, `X-MQ-Correlation-Id`, `X-MQ-Message-Type`, `X-MQ-Format`, `X-MQ-Character-Set` (the original CCSID), `X-MQ-Reply-To-Queue`, `X-MQ-Reply-To-Queue-Manager`, `X-MQ-Priority`, `X-MQ-Persistence`, `X-MQ-Put-Appl-Name`, `X-MQ-User-Id` and `X-MQ-Properties`, so stubs can match on URL, header or body. Text bodies are transcoded to UTF-8 before the call, which keeps body matchers working for messages in any CCSID. Non-ASCII header values are URL-encoded and listed in `X-MQ-Encoded-Headers`.
+
+**Controlling the reply.** The stub sets reply metadata through its own response headers: `X-MQ-Properties`, `X-MQ-Format`, `X-MQ-Character-Set`, `X-MQ-Message-Type`, `X-MQ-Expiry`. **HTTP 204 means stay silent** — the integration never answers, which is how you test timeout handling in the system under test. Delays, response templates and scenarios come from WireMock itself (`fixedDelayMilliseconds`, `{{jsonPath request.body ...}}`, stateful scenarios).
+
+**Delivery.** The request is taken under syncpoint and committed together with the reply, so a message is never lost:
+
+| What happens | Outcome |
+|---|---|
+| Stub answers 2xx | Reply put, request committed (`REPLIED`) |
+| Stub answers 204 | No reply, request committed (`SILENCED`) |
+| Stub answers another status (e.g. 404 — no stub matched) | No reply, request dropped (`STUB_ERROR`) |
+| No `ReplyToQ` and no `replyQueue` | Request dropped (`NO_REPLY_QUEUE`) |
+| WireMock unreachable | Request stays in the queue until WireMock is back; state `STUB_UNAVAILABLE` |
+| Stub timeout, failed reply put | Request returned to the queue and retried; dropped after 3 attempts (`GAVE_UP`) |
+| Responder stopped or MQ connection lost mid-processing | Request returned to the queue |
+
+**Journal.** `GET /responders/{name}/journal` shows the last deliveries, newest first: the request (ids, properties, body preview), the WireMock call (URL, status, duration, response preview), the reply that was put, and the outcome. When no stub matches, WireMock answers 404 with a near-miss report — the closest stub and what differed — and that report is in the journal entry, so you do not have to dig through WireMock's own logs.
 
 **Managing responders.**
 
 | Endpoint | What it does |
 |---|---|
-| `POST /responders` | Create and start one; `201` with `Location` |
+| `PUT /responders/{name}` | Create (`201`) or replace (`200`); the same configuration changes nothing |
+| `POST /responders` | Create only; `201` with `Location`, `409` if the name is taken |
 | `GET /responders` | List all with live statistics |
-| `GET /responders/{name}` | Status of one |
+| `GET /responders/{name}` | Status of one; the output can be sent back to `PUT` as is |
+| `GET /responders/{name}/journal?limit=50` | Recent deliveries (up to 200 kept) |
+| `POST /responders/{name}/reset` | Zero the counters and clear the journal — handy at the start of a test |
 | `DELETE /responders/{name}` | Stop and remove; returns the final statistics |
 
-Statistics per responder: `state` (`STARTING` → `RUNNING`, `RECONNECTING` while the queue manager is away, `STOPPED` after removal), `received`, `replied`, `silenced` (stub answered 204), `errors` and `lastError`.
+Statistics per responder: `state` (`STARTING` → `RUNNING`; `STUB_UNAVAILABLE` while WireMock is unreachable; `RECONNECTING` while the queue manager is away or the queue cannot be opened; `STOPPING` → `STOPPED` after removal), `received` (a retried message counts once), `replied`, `silenced` (stub answered 204), `retried`, `errors` (messages dropped without a reply) and `lastError`.
 
-`DELETE` waits for the listener to actually stop before answering, so recreating a responder with the same name never leaves two competing listeners on one queue.
+`DELETE` waits up to 10 s for the listener to stop. `200` means it has stopped, so recreating a responder with the same name never leaves two competing listeners on one queue; a message it was processing returns to the queue. `202` means it is still finishing: it stays in the list as `STOPPING`, keeps the name reserved and disappears on its own.
 
-Responders survive queue manager restarts (automatic reconnect with backoff) but live in process memory. To start them together with the service, pass `--responders=file.json` (or `RESPONDERS_FILE`) with an array of the same configuration objects; a broken entry is skipped and logged without affecting the others.
+**Persistence.** With `--responders=file.json` (or `RESPONDERS_FILE`) every change made through the API is written to that file, and the responders in it are started with the service — on a shared stand they survive restarts. The file is a JSON array of the same configuration objects; it is created on the first change. A broken entry is skipped and logged, and the original file is copied to `<file>.<timestamp>.bak` before it is rewritten. Without the file, responders live in process memory only. Either way they survive queue manager restarts (automatic reconnect with backoff).
 
 ## RFH2 and message properties
 
@@ -295,16 +315,17 @@ All errors are JSON: `{"error","details","mqCompletionCode","mqReasonCode","caus
 
 - **One shared API token, no TLS on the HTTP side.** There are no per-user tokens or permissions; put a TLS-terminating proxy in front if the token crosses an untrusted network. MQ-side TLS is not configured either; only plain TCP with optional MQCSP user/password.
 - **One queue manager per process.** Point separate instances at separate stands.
-- Responders are held in memory; use the responders file to survive a restart.
-- Messages are read and replied outside syncpoint. If the service dies between reading a request and sending the reply, that message is lost — acceptable for a test tool, not for production traffic.
+- Without `RESPONDERS_FILE`, responders are held in memory only.
+- Responder delivery is at-least-once: if the connection breaks exactly while the reply is being committed, the request may be processed again and answered twice.
+- The manual endpoints (`DELETE .../messages/{msgId}`, `/rpc`) work outside syncpoint: a consumed message lives on in the HTTP response only.
 - Browse caps bodies at 256 KB per message; use the single-message endpoint for the full payload.
 - Queue names containing `/` cannot be addressed through the path.
 
 ## Testing
 
-Unit tests need no queue manager and run with the build: `./gradlew test`. They cover configuration, access control and the HTTP layer as a whole — routes, the OpenAPI spec and Swagger UI.
+Unit tests need no queue manager and run with the build: `./gradlew test`. They cover configuration, access control, the HTTP layer as a whole — routes, the OpenAPI spec and Swagger UI — and how responders handle messages, against a fake WireMock: replies and correlation, silence, stub errors, retries, an unreachable stub, the journal and the responders file.
 
-Two end-to-end suites run against a real IBM MQ (and WireMock for responders) — 73 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle and statistics.
+Two end-to-end suites run against a real IBM MQ (and WireMock for responders) — 82 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle, statistics, journal, idempotent PUT, and a message returned to the queue when its responder is stopped mid-processing.
 
 ```bash
 # 1. IBM MQ Advanced for Developers (add --platform linux/amd64 on Apple Silicon)
@@ -352,12 +373,14 @@ app/src/main/java/me/waldemar/
 ├── PutOptions.java          put parameters
 ├── Responder.java           background listener: queue -> WireMock -> reply
 ├── ResponderConfig.java     responder configuration and validation
-├── ResponderManager.java    responder registry
-└── ResponderStatus.java     responder configuration + live statistics
+├── ResponderManager.java    responder registry: create, replace, stop, queue check
+├── ResponderStore.java      responders file: load on start, atomic rewrite on change
+├── ResponderStatus.java     responder configuration + live statistics
+└── JournalEntry.java        one delivery in a responder's journal
 app/src/test/java/me/waldemar/   unit tests, no MQ needed
 e2e/
 ├── e2e.py                   core API suite (55 checks)
-└── responder-e2e.py         responder suite (18 checks)
+└── responder-e2e.py         responder suite (27 checks)
 ```
 
 ## License

@@ -38,6 +38,8 @@ def check(name, cond, info=""):
 
 
 # --- подготовка: чистые очереди, чистый WireMock, стабы ---
+# респондеры сохраняются в RESPONDERS_FILE: хвост от упавшего прогона мог пережить рестарт
+call(MQWB, "DELETE", "/responders/demo")
 for q in ("DEV.QUEUE.1", "DEV.QUEUE.2", "DEV.QUEUE.3"):
     call(MQWB, "DELETE", f"/queues/{q}/messages")
 call(WM, "DELETE", "/__admin/mappings")
@@ -57,7 +59,11 @@ stub_silent = {
     "request": {"urlPath": "/mq/Silence", "method": "POST"},
     "response": {"status": 204},
 }
-for stub in (stub_ok, stub_silent):
+stub_slow = {
+    "request": {"urlPath": "/mq/Slow", "method": "POST"},
+    "response": {"status": 200, "body": "late", "fixedDelayMilliseconds": 8000},
+}
+for stub in (stub_ok, stub_silent, stub_slow):
     st, _, bd = call(WM, "POST", "/__admin/mappings", json.dumps(stub).encode(),
                      {"Content-Type": "application/json"})
     assert st == 201, f"стаб не создался: {st} {bd[:200]}"
@@ -126,19 +132,65 @@ check("статистика: silenced=1", stat["silenced"] == 1, json.dumps(stat
 check("статистика: errors=1 c 404", stat["errors"] == 1 and "404" in (stat["lastError"] or ""),
       json.dumps(stat)[:300])
 
-# 7. DELETE: респондер останавливается и перестаёт читать очередь
+# 7. Журнал: исходы по каждому сообщению, на 404 — отчёт WireMock о ближайшем стабе
+st, hd, bd = call(MQWB, "GET", "/responders/demo/journal")
+journal = json.loads(bd) if st == 200 else []
+check("журнал: исходы, новые первыми",
+      [e["outcome"] for e in journal] == ["STUB_ERROR", "SILENCED", "REPLIED", "REPLIED"],
+      [e.get("outcome") for e in journal])
+nope = journal[0] if journal else {}
+check("журнал: 404 с near-miss отчётом WireMock",
+      (nope.get("stub") or {}).get("status") == 404
+      and "Request was not matched" in ((nope.get("stub") or {}).get("bodyPreview") or ""),
+      json.dumps(nope.get("stub"))[:300])
+check("журнал: куда ушёл ответ", len(journal) > 2 and (journal[2].get("reply") or {}).get("queue") == "DEV.QUEUE.3",
+      json.dumps(journal[2] if len(journal) > 2 else None)[:300])
+
+# 8. PUT с той же конфигурацией — ничего не перезапускает, статистика на месте
+started = stat["startedAt"]
+st, hd, bd = call(MQWB, "PUT", "/responders/demo", json.dumps(cfg).encode(),
+                  {"Content-Type": "application/json"})
+same = json.loads(bd)
+check("PUT того же конфига -> 200 без рестарта", st == 200 and same["startedAt"] == started
+      and same["received"] == 4, f"{st} {bd[:300]}")
+
+# 9. Сброс статистики и журнала
+st, hd, bd = call(MQWB, "POST", "/responders/demo/reset")
+check("reset обнуляет счётчики", st == 200 and json.loads(bd)["received"] == 0, f"{st} {bd[:200]}")
+st, hd, bd = call(MQWB, "GET", "/responders/demo/journal")
+check("reset очищает журнал", st == 200 and json.loads(bd) == [], bd[:200])
+
+# 10. Опечатка в очереди -> сразу 404, а не вечный RECONNECTING
+st, hd, bd = call(MQWB, "POST", "/responders", json.dumps(
+    {"name": "ghost", "requestQueue": "NO.SUCH.QUEUE", "wiremockUrl": WM}).encode(),
+                  {"Content-Type": "application/json"})
+check("несуществующая requestQueue -> 404", st == 404
+      and json.loads(bd).get("details") == "MQRC_UNKNOWN_OBJECT_NAME", f"{st} {bd[:200]}")
+
+# 11. DELETE посреди обработки: сообщение не теряется, а возвращается в очередь
+call(MQWB, "POST", "/queues/DEV.QUEUE.2/messages", b'{"slow":true}',
+     {"Content-Type": "application/json", "X-MQ-Properties": '{"operation": "Slow"}'})
+time.sleep(1.5)  # респондер забрал сообщение и ждёт стаб (задержка 8 с)
+t0 = time.time()
 st, hd, bd = call(MQWB, "DELETE", "/responders/demo")
-check("удаление 200", st == 200, f"{st} {bd[:200]}")
-time.sleep(6)  # ждём выхода из MQGET wait (интервал 5 с)
+check("удаление 200, STOPPED", st == 200 and json.loads(bd)["state"] == "STOPPED", f"{st} {bd[:200]}")
+check("удаление не ждёт медленный стаб", time.time() - t0 < 5, f"{time.time() - t0:.1f}s")
+st, hd, bd = call(MQWB, "GET", "/queues/DEV.QUEUE.2/messages")
+msgs = json.loads(bd)["messages"]
+check("сообщение в обработке вернулось в очередь",
+      len(msgs) == 1 and (msgs[0].get("properties") or {}).get("operation") == "Slow", bd[:300])
+
+# 12. После удаления очередь больше никто не читает
 call(MQWB, "POST", "/queues/DEV.QUEUE.2/messages", b'{"after":"delete"}',
      {"Content-Type": "application/json", "X-MQ-Properties": '{"operation": "CreateOrder"}'})
 time.sleep(2)
 st, hd, bd = call(MQWB, "GET", "/queues/DEV.QUEUE.2/messages")
-check("после удаления очередь не читается", json.loads(bd)["depth"] == 1, bd[:200])
+check("после удаления очередь не читается", json.loads(bd)["depth"] == 2, bd[:200])
 st, hd, bd = call(MQWB, "GET", "/responders/demo")
 check("удалённый респондер -> 404", st == 404, f"{st}")
 st, hd, bd = call(MQWB, "GET", "/responders")
-check("список пуст", json.loads(bd) == [], bd[:100])
+# на общем стенде у команды могут быть свои респондеры — проверяем только свой
+check("demo нет в списке", all(r["name"] != "demo" for r in json.loads(bd)), bd[:200])
 
 # --- уборка ---
 for q in ("DEV.QUEUE.1", "DEV.QUEUE.2", "DEV.QUEUE.3"):

@@ -71,6 +71,7 @@ final class OpenApiDocs {
         if (spec.path("security").isNull()) {
             spec.remove("security");
         }
+        describeReferencedProperties(spec);
 
         JsonNode paths = spec.path("paths");
         for (Iterator<Map.Entry<String, JsonNode>> it = paths.fields(); it.hasNext(); ) {
@@ -103,6 +104,21 @@ final class OpenApiDocs {
             json.set("example", JSON.readTree(example.asText()));
         } catch (JsonProcessingException e) {
             // не JSON — оставляем как написано
+        }
+    }
+
+    /**
+     * В OpenAPI 3.0 соседние с $ref ключи игнорируются: описание поля-ссылки (например, outcome в журнале)
+     * Swagger UI не показал бы. Обёртка allOf с одним $ref — стандартный способ сохранить описание.
+     */
+    private static void describeReferencedProperties(ObjectNode spec) {
+        for (JsonNode schema : spec.path("components").path("schemas")) {
+            for (JsonNode property : schema.path("properties")) {
+                if (property instanceof ObjectNode p && p.has("$ref") && p.size() > 1) {
+                    String ref = p.remove("$ref").asText();
+                    p.putArray("allOf").addObject().put("$ref", ref);
+                }
+            }
         }
     }
 

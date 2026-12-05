@@ -226,6 +226,17 @@ public final class Messages {
         return suspicious * 20 > checked ? null : s; // больше 5% мусора — не текст
     }
 
+    /** Символьное имя MQMD MsgType для заголовков и JSON; неизвестные — числом. */
+    public static String messageTypeName(int type) {
+        return switch (type) {
+            case MQConstants.MQMT_DATAGRAM -> "DATAGRAM";
+            case MQConstants.MQMT_REQUEST -> "REQUEST";
+            case MQConstants.MQMT_REPLY -> "REPLY";
+            case MQConstants.MQMT_REPORT -> "REPORT";
+            default -> String.valueOf(type);
+        };
+    }
+
     public static String hex(byte[] bytes) {
         return HEX.formatHex(bytes);
     }
