@@ -170,6 +170,9 @@ final class OpenApiDocs {
             spec.remove("security");
         }
         describeReferencedProperties(spec);
+        for (JsonNode schema : spec.path("components").path("schemas")) {
+            for (JsonNode property : schema.path("properties")) numericExample(property, property);
+        }
 
         JsonNode paths = spec.path("paths");
         for (Iterator<Map.Entry<String, JsonNode>> it = paths.fields(); it.hasNext(); ) {
@@ -181,6 +184,7 @@ final class OpenApiDocs {
                 parseJsonExamples(operation);
                 if (PUTS_MESSAGE.contains(id)) addRequestHeaders(operation, "requestReply".equals(id));
                 if (RETURNS_MESSAGE.contains(id)) addResponseHeaders(operation);
+                for (JsonNode param : operation.path("parameters")) numericExample(param, param.path("schema"));
                 String tag = operation.at("/tags/0").asText();
                 if ((tag.equals("queues") || tag.equals("service")) && !WITHOUT_MQ.contains(path.getKey())) {
                     addMqResponses(operation, path.getKey());
@@ -255,6 +259,21 @@ final class OpenApiDocs {
                     p.putArray("allOf").addObject().put("$ref", ref);
                 }
             }
+        }
+    }
+
+    /**
+     * Пример в аннотации — всегда строка, и для integer-параметра или поля в спеку попадает "200": по схеме
+     * это неверный пример, и генератор клиента подставил бы строку. Числа становятся числами.
+     */
+    private static void numericExample(JsonNode holder, JsonNode schema) {
+        if (!(holder instanceof ObjectNode node) || !"integer".equals(schema.path("type").asText())) return;
+        JsonNode example = node.get("example");
+        if (example == null || !example.isTextual()) return;
+        try {
+            node.put("example", Long.parseLong(example.asText().trim()));
+        } catch (NumberFormatException e) {
+            // не число — оставляем как написано
         }
     }
 

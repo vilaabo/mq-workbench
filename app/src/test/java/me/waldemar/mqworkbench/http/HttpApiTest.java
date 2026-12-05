@@ -167,6 +167,31 @@ class HttpApiTest {
                     .isObject());
             assertTrue(spec.at("/paths/~1responders/post/requestBody/content/application~1json/example").isObject());
             assertTrue(spec.at("/paths/~1rpc/post/requestBody/content/application~1json/example").isObject());
+
+            // примеры integer-параметров и полей — числа, а не строки "200" (иначе пример не соответствует схеме)
+            List<String> stringly = new ArrayList<>();
+            spec.get("paths").forEach(path -> path.forEach(op -> op.path("parameters").forEach(p -> {
+                if (p.at("/schema/type").asText().equals("integer") && p.has("example") && !p.get("example").isNumber()) {
+                    stringly.add(op.get("operationId").asText() + " " + p.get("name").asText());
+                }
+            })));
+            spec.at("/components/schemas").fields().forEachRemaining(schema ->
+                    schema.getValue().path("properties").fields().forEachRemaining(prop -> {
+                        JsonNode v = prop.getValue();
+                        if (v.path("type").asText().equals("integer") && v.has("example") && !v.get("example").isNumber()) {
+                            stringly.add(schema.getKey() + "." + prop.getKey());
+                        }
+                    }));
+            assertTrue(stringly.isEmpty(), "integer examples written as strings: " + stringly);
+            JsonNode limitExample = findParam(spec, "/paths/~1queues~1{queue}~1messages/get", "limit").get("example");
+            assertTrue(limitExample.isNumber() && limitExample.asInt() == 200, String.valueOf(limitExample));
+        }
+
+        private static JsonNode findParam(JsonNode spec, String operation, String name) {
+            for (JsonNode p : spec.at(operation + "/parameters")) {
+                if (p.path("name").asText().equals(name)) return p;
+            }
+            throw new AssertionError(name + " not documented at " + operation);
         }
 
         @Test
