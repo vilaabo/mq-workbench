@@ -70,12 +70,6 @@ public class Responder implements Runnable {
     /** Столько MsgId помнится для подсчёта попыток; хватает с запасом — сообщение повторяется сразу. */
     private static final int TRACKED_MESSAGES = 1_000;
 
-    /** Коды, после которых соединение с MQ уже не годится: незакоммиченный get откатит сам менеджер. */
-    private static final Set<Integer> CONNECTION_FAILURES = Set.of(
-            MQConstants.MQRC_CONNECTION_BROKEN, MQConstants.MQRC_HCONN_ERROR,
-            MQConstants.MQRC_Q_MGR_NOT_AVAILABLE, MQConstants.MQRC_Q_MGR_QUIESCING,
-            MQConstants.MQRC_Q_MGR_STOPPING, MQConstants.MQRC_CONNECTION_QUIESCING);
-
     public enum State { STARTING, RUNNING, STUB_UNAVAILABLE, RECONNECTING, STOPPING, STOPPED }
 
     /** Что сделать с единицей работы MQ, в которой забрано сообщение. */
@@ -345,7 +339,7 @@ public class Responder implements Runnable {
         try {
             sender.send(reply, replyQueue, replyQueueManager);
         } catch (MQException e) {
-            if (CONNECTION_FAILURES.contains(e.reasonCode)) {
+            if (MqConnectionFactory.isConnectionFailure(e.reasonCode)) {
                 failedAttempts.put(id, failures);
                 record(DeliveryOutcome.RETURNED_TO_QUEUE, d, call, null,
                         "MQ connection lost while replying: " + describe(e));

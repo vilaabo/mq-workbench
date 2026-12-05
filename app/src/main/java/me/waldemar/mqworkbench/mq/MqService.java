@@ -50,8 +50,9 @@ public class MqService {
     /** reply == null означает таймаут ожидания ответа. */
     public record RpcResult(byte[] requestMessageId, byte[] correlationUsed, StoredMessage reply) {}
 
+    /** Обращение к брокеру: соединение из пула могло бы «ответить» и без него, а /health должен знать правду. */
     public void ping() throws MQException, IOException {
-        mq.withQueueManager(qMgr -> Boolean.TRUE);
+        mq.withQueueManager(qMgr -> qMgr.getCommandLevel());
     }
 
     /**

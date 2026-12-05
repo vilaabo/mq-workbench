@@ -54,6 +54,7 @@ public final class MqWorkbench {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             // незакоммиченные сообщения откатываются и остаются в очереди; файл респондеров не трогается
             responders.stopAll();
+            connections.close();
         }, "responders-shutdown"));
 
         http.javalin().start(cfg.apiPort());

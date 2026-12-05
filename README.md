@@ -45,7 +45,7 @@ flowchart LR
 - **`POST /rpc`** — a full request-reply round-trip in one HTTP call: put, then wait for the correlated reply
 - **Responders** — background listeners that turn WireMock into a complete MQ integration stub: no lost messages, a per-message journal, idempotent `PUT`, saved across restarts
 - Unwraps header chains: RFH2 (including RFH2→RFH2) and MQDLH, so dead-letter queues show the reason as `dlh.Reason`
-- Stateless: a fresh MQ connection per request — network drops and queue manager restarts never require a service restart
+- Reused MQ connections: an API call does not wait for a connect handshake, and broken connections are detected and replaced — network drops and queue manager restarts never require a service restart
 - MQ errors mapped to honest HTTP statuses with symbolic reason names (`MQRC_UNKNOWN_OBJECT_NAME` → 404)
 - **Swagger UI** at `/swagger`, OpenAPI 3.0 spec at `/openapi.json`
 - Optional **API token** for shared stands, with an **Authorize** button in Swagger UI
@@ -414,7 +414,8 @@ app/src/main/java/me/waldemar/mqworkbench/
 │   ├── CliArgs.java            --key=value parser
 │   └── BuildInfo.java          version from the build
 ├── mq/                         IBM MQ, no HTTP
-│   ├── MqConnectionFactory.java  a connection per operation (+ MQCSP)
+│   ├── MqConnectionFactory.java  connections: pooled for API calls, dedicated for responders (+ MQCSP)
+│   ├── ConnectionPool.java     idle connections: reuse, check after idling, expiry
 │   ├── MqService.java          messages: browse, get (by MsgId or next, with waiting), put, purge, request-reply
 │   ├── QueueDirectory.java     queues as objects: list (PCF), attributes (MQINQ), aliases and remote queues
 │   ├── Messages.java           MQMessage codec: MQMD, RFH2/MQDLH chains, CCSIDs
