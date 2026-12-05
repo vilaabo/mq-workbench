@@ -381,8 +381,11 @@ Issues and pull requests are welcome, in English or Russian. Please keep the two
 
 ```
 app/src/main/java/me/waldemar/
-├── MqApi.java               HTTP layer: routes, X-MQ-* headers, OpenAPI, error mapping
+├── MqApi.java               entry point and HTTP app: Javalin/OpenAPI setup, routes, error mapping
+├── QueueRoutes.java         manual queue work: list, browse, put, get/consume, next, purge, rpc
+├── ResponderRoutes.java     responder endpoints: create/replace, status, journal, reset, delete
 ├── HeaderCodec.java         MQ message <-> X-MQ-* headers and HTTP body, both directions
+├── Params.java              strict query-parameter parsing
 ├── ApiSecurity.java         access control: API token, cross-site request protection
 ├── OpenApiDocs.java         OpenAPI post-processing: sections, security, Swagger UI version
 ├── MqService.java           queue operations: list (PCF), browse/get/next/put/purge/rpc/queueInfo

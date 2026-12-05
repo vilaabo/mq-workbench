@@ -381,8 +381,11 @@ Issues и pull request'ы приветствуются, на английско�
 
 ```
 app/src/main/java/me/waldemar/
-├── MqApi.java               HTTP-слой: маршруты, заголовки X-MQ-*, OpenAPI, маппинг ошибок
+├── MqApi.java               точка входа и HTTP-приложение: настройка Javalin/OpenAPI, маршруты, маппинг ошибок
+├── QueueRoutes.java         ручная работа с очередями: список, browse, put, get/consume, next, purge, rpc
+├── ResponderRoutes.java     эндпоинты респондеров: создание/замена, статус, журнал, сброс, удаление
 ├── HeaderCodec.java         сообщение MQ <-> заголовки X-MQ-* и HTTP-тело, в обе стороны
+├── Params.java              строгий разбор параметров запроса
 ├── ApiSecurity.java         контроль доступа: токен API, защита от межсайтовых запросов
 ├── OpenApiDocs.java         достройка OpenAPI: разделы, авторизация, версия Swagger UI
 ├── MqService.java           операции с очередями: список (PCF), browse/get/next/put/purge/rpc/queueInfo
