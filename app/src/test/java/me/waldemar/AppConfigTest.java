@@ -61,6 +61,17 @@ class AppConfigTest {
     }
 
     @Test
+    void typosInOptionsAreReportedNotIgnored() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> AppConfig.load(
+                new String[]{"--host=mq", "--port=1414", "--channel=CH", "--qmgr=QM1", "--api-prot=9090"},
+                Map.of(), dir.resolve("missing.env")));
+        assertTrue(e.getMessage().contains("--api-prot"), e.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> AppConfig.load(
+                new String[]{"--host=mq", "--port=1414", "--channel=CH", "--qmgr=QM1", "localhost"},
+                Map.of(), dir.resolve("missing.env")));
+    }
+
+    @Test
     void missingRequiredSettingIsReported() {
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> AppConfig.load(new String[]{"--host=mq"}, Map.of(), dir.resolve("missing.env")));

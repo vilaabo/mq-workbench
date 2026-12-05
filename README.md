@@ -96,7 +96,7 @@ Sources in priority order: CLI arguments → environment variables → a `.env` 
 | `--api-token` | `API_TOKEN` | no | — | Access token for the HTTP API; see [Authentication](#authentication) |
 | `--responders` | `RESPONDERS_FILE` | no | — | JSON file where responders are saved and restored from on start; see [Persistence](#responders-stubbing-mq-integrations-with-wiremock) |
 
-Prefer environment variables or `.env` for `MQ_PASSWORD` and `API_TOKEN`: command-line arguments are visible to every user of the host in `ps`. Values in `.env` may be quoted (`API_TOKEN="..."`).
+Prefer environment variables or `.env` for `MQ_PASSWORD` and `API_TOKEN`: command-line arguments are visible to every user of the host in `ps`. Values in `.env` may be quoted (`API_TOKEN="..."`). Unknown command-line options are rejected at start, so a typo such as `--api-prot=9090` cannot silently leave the default in place.
 
 ### Authentication
 

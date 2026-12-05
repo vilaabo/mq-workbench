@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Конфигурация подключения. Приоритет источников: CLI-аргументы > переменные окружения > .env в текущей директории.
@@ -30,6 +31,8 @@ public record AppConfig(
     /** Вариант с явными источниками — для тестов. */
     static AppConfig load(String[] args, Map<String, String> environment, Path dotenv) {
         MqArgs cli = new MqArgs(args);
+        cli.rejectUnknown(Set.of("host", "port", "channel", "qmgr", "user", "password", "api-port",
+                "responders", "api-token"));
         Map<String, String> env = new HashMap<>(environment);
         loadDotEnv(env, dotenv);
 

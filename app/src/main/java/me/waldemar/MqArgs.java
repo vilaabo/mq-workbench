@@ -4,7 +4,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
+/** Аргументы командной строки вида --key=value или --key value. */
 public class MqArgs {
 
     private final Map<String, String> values = new LinkedHashMap<>();
@@ -33,34 +35,18 @@ public class MqArgs {
         return values.get(key);
     }
 
-    public String required(String key) {
-        String v = values.get(key);
-        if (v == null || v.isBlank()) {
-            throw new IllegalArgumentException("Не передан обязательный CLI-аргумент: --" + key);
+    /**
+     * Опечатка в имени (--api-prot=9090) не должна молча оставить значение по умолчанию —
+     * всё, что не из списка, и позиционные аргументы считаются ошибкой.
+     */
+    void rejectUnknown(Set<String> known) {
+        List<String> unknown = values.keySet().stream().filter(k -> !known.contains(k)).map(k -> "--" + k).toList();
+        if (!unknown.isEmpty()) {
+            throw new IllegalArgumentException("Unknown option(s): " + String.join(", ", unknown));
         }
-        return v;
-    }
-
-    public int requiredInt(String key) {
-        String v = required(key);
-        try {
-            return Integer.parseInt(v);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("CLI-аргумент --" + key + " должен быть числом, получено: " + v);
+        if (!positional.isEmpty()) {
+            throw new IllegalArgumentException("Unexpected argument(s): " + String.join(" ", positional)
+                    + " — options are written as --name=value");
         }
-    }
-
-    public int optionalInt(String key, int defaultValue) {
-        String v = values.get(key);
-        if (v == null || v.isBlank()) return defaultValue;
-        try {
-            return Integer.parseInt(v);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("CLI-аргумент --" + key + " должен быть числом, получено: " + v);
-        }
-    }
-
-    public List<String> positional() {
-        return positional;
     }
 }
