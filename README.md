@@ -365,6 +365,8 @@ python3 e2e/e2e.py
 python3 e2e/responder-e2e.py
 ```
 
+Locally, one command starts IBM MQ and WireMock in containers, builds the service and runs both suites: `./e2e/run.sh` (`DOCKER=podman` for podman, `KEEP=1` to keep the containers). The manual steps it automates are below.
+
 In GitHub Actions the same suites run on demand: **Actions → e2e → Run workflow** starts IBM MQ and WireMock as service containers.
 
 Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN` (when the service runs with `API_TOKEN`); the responder suite also honors `WIREMOCK_URL` (default `http://localhost:8888`). They clean up after themselves and expect `DEV.QUEUE.1..3`, which the developer image creates out of the box.
