@@ -1,13 +1,16 @@
 [versions]
-ibm-mq = "9.3.4.0"
+ibm-mq = "9.4.5.1"
 javalin = "6.3.0"
 javalin-openapi = "6.3.0"
-jackson = "2.17.2"
+jackson = "2.23.0"
 slf4j = "2.0.13"
 # версия задаётся и в OpenApiDocs.SWAGGER_UI_VERSION — HttpApiTest проверяет, что страница её находит
 swagger-ui = "5.36.0"
 junit-jupiter = "5.12.1"
 shadow = "9.6.0"
+# транзитивные от клиента MQ: поднимаем до версий без известных уязвимостей (OSV)
+org-json = "20260814"
+bouncycastle = "1.87"
 
 [libraries]
 ibm-mq-allclient = { module = "com.ibm.mq:com.ibm.mq.allclient", version.ref = "ibm-mq" }
@@ -19,6 +22,10 @@ jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind", ver
 slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
 swagger-ui = { module = "org.webjars:swagger-ui", version.ref = "swagger-ui" }
 junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit-jupiter" }
+org-json = { module = "org.json:json", version.ref = "org-json" }
+bouncycastle-bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
+bouncycastle-bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
+bouncycastle-bcutil = { module = "org.bouncycastle:bcutil-jdk18on", version.ref = "bouncycastle" }
 
 [plugins]
 shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }

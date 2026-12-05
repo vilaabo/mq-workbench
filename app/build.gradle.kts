@@ -22,6 +22,14 @@ dependencies {
     annotationProcessor(libs.javalin.openapi.processor)
     implementation(libs.swagger.ui)
 
+    constraints {
+        // приходят с клиентом MQ; его версии отстают от исправлений уязвимостей
+        implementation(libs.org.json) { because("GHSA-ghc9-756g-vrcv, fixed in 20260719") }
+        implementation(libs.bouncycastle.bcprov) { because("GHSA-9pwp-9qqc-pr26, GHSA-qp49-qgx5-5m26") }
+        implementation(libs.bouncycastle.bcpkix) { because("same release line as bcprov") }
+        implementation(libs.bouncycastle.bcutil) { because("same release line as bcprov") }
+    }
+
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
