@@ -111,7 +111,13 @@ curl -H "Authorization: Bearer $API_TOKEN" http://stand:8080/responders
 
 ## API
 
-Интерактивная документация: **`/swagger`** — генерируется из аннотаций при сборке, поэтому не может разойтись с кодом. Операции сгруппированы по двум задачам сервиса: **queues** (ручная работа с очередями и сообщениями, запрос-ответ) и **responders** (листенеры с ответами из WireMock). Машиночитаемая спека: `/openapi.json`.
+Интерактивная документация: **`/swagger`** — генерируется из аннотаций при сборке, поэтому не может разойтись с кодом. Машиночитаемая спека: `/openapi.json`. 16 операций, сгруппированных по двум задачам сервиса:
+
+| Раздел | Операции |
+|---|---|
+| **queues** — ручная работа | `GET /queues` · `GET /queues/{queue}` · `GET`/`POST`/`DELETE /queues/{queue}/messages` (browse / put / purge) · `GET`/`DELETE /queues/{queue}/messages/{messageId}` (прочитать / забрать одно, `next` — первое) · `POST /rpc` |
+| **responders** — листенеры с WireMock | `PUT`/`GET`/`DELETE /responders/{name}` · `GET /responders` · `GET /responders/{name}/journal` · `POST /responders/{name}/reset` · `POST /responders` (устарел, используйте `PUT`) |
+| **service** | `GET /health` |
 
 ### GET /health
 
@@ -119,7 +125,7 @@ curl -H "Authorization: Bearer $API_TOKEN" http://stand:8080/responders
 
 ### GET /queues?name=DEV.*
 
-Очереди менеджера по имени: `type` (`LOCAL`, `ALIAS`, `REMOTE`, `MODEL`), у локальных — `depth`, `maxDepth`, счётчики открытий и флаги запрета, у алиасов и удалённых — `target`. `name` — имя очереди или generic-имя со `*` в конце (по умолчанию `*`); очереди `SYSTEM.*` скрыты, пока не передан `includeSystem=true`.
+Очереди менеджера по имени, каждая — в том же виде, что отдаёт `GET /queues/{queue}`. `name` — имя очереди или generic-имя со `*` в конце (по умолчанию `*`); очереди `SYSTEM.*` скрыты, пока не передан `includeSystem=true`.
 
 Работает через PCF-команду `MQCMD_INQUIRE_Q`, которой нужно больше, чем доступ к очередям. Без этих прав ответ — `403` с объяснением в `cause`; остальные эндпоинты работают как обычно. Если командный сервер не ответил — `502`. Набор ниже проверен на `icr.io/ibm-messaging/mq` (подставьте своего пользователя вместо `app` и свои очереди вместо `DEV.**`):
 
@@ -134,7 +140,7 @@ SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
 
 ### GET /queues/{queue}
 
-Атрибуты очереди: `depth`, `maxDepth`, `maxMessageLength`, `openInputCount`, `openOutputCount`, `getInhibited`, `putInhibited`. Только локальные очереди — удалённые и алиасы опросить нельзя, для них будет `400`.
+`queue`, `type` (`LOCAL`, `ALIAS`, `REMOTE`, `MODEL`), `description`, `depth`, `maxDepth`, `maxMessageLength`, `openInputCount`, `openOutputCount`, `getInhibited`, `putInhibited`, а у алиаса и удалённой очереди — `target` (и `targetQueueManager`): куда она ведёт. Поля, не применимые к типу, — `null`; глубина есть только у локальной очереди. Обычный MQINQ: нужны права inquire на очередь, а не PCF.
 
 ### GET /queues/{queue}/messages?limit=200&correlationId=...
 
@@ -151,7 +157,7 @@ Browse читает только первые 32 КБ каждого сообщ�
 
 `correlationId` (hex) оставляет только сообщения с этим CorrelId; отбор делает сам менеджер очередей, так что на глубоких очередях это быстро.
 
-Порядок сообщений — тот, в котором их отдаёт MQ: при стандартном `MSGDLVSQ(PRIORITY)` сначала идут приоритетные, а не те, что положили раньше.
+Порядок сообщений — тот, в котором их отдаёт MQ: при стандартном `MSGDLVSQ(PRIORITY)` сначала идут приоритетные, а не те, что положили раньше. Browse работает и через алиас; `depth` тогда `null`.
 
 **Постраничный обход.** Пока `moreAvailable` равно true, повторяйте запрос с `after=<nextAfter>`:
 
@@ -162,35 +168,35 @@ curl 'http://localhost:8080/queues/DEV.QUEUE.1/messages?limit=100&after=414D5120
 
 Если сообщение из `after` за это время забрали, ответ будет `404` — начните обход заново.
 
-### GET /queues/{queue}/messages/{msgId}
+### GET | DELETE /queues/{queue}/messages/{messageId}
 
-Одно сообщение по MsgId (hex), **без удаления**. Тело сообщения возвращается телом ответа: текст перекодируется в UTF-8, `Content-Type` определяется по содержимому; бинарь приходит как `application/octet-stream`. С `?raw=true` отдаются байты ровно как в очереди.
+Одно сообщение. `{messageId}` — MsgId в hex или `next` — первое сообщение очереди. `GET` оставляет его в очереди, `DELETE` **забирает** (ответ — само сообщение, так что ничего не теряется).
 
-Метаданные приходят заголовками ответа — теми же именами, что принимает POST, поэтому копирование заголовков воспроизводит сообщение:
+| Параметр | Что означает |
+|---|---|
+| `correlationId` | Только сообщение с этим CorrelId (hex) |
+| `waitSeconds` | Ждать подходящее сообщение до стольких секунд, 0..300 (по умолчанию 0) — так автотест дожидается, пока тестируемая система что-то положит |
+| `raw` | `true` — байты как в очереди, `application/octet-stream`, без перекодировки |
+
+Если подходящего сообщения нет (за время ожидания) — `404` с `MQRC_NO_MSG_AVAILABLE` и объяснением в `cause`.
+
+```bash
+# положили запрос — забираем ровно его ответ
+curl -X DELETE 'http://localhost:8080/queues/APP.REPLY.Q/messages/next?correlationId=414D5120...&waitSeconds=30'
+```
+
+Тело сообщения возвращается телом ответа: текст перекодируется в UTF-8, `Content-Type` определяется по содержимому; бинарь приходит как `application/octet-stream`. Метаданные приходят заголовками ответа — теми же именами, что принимает POST, поэтому копирование заголовков воспроизводит сообщение:
 
 ```
 X-MQ-Message-Id, X-MQ-Correlation-Id, X-MQ-Message-Type, X-MQ-Format (формат тела),
 X-MQ-Mqmd-Format, X-MQ-Character-Set, X-MQ-Encoding, X-MQ-Priority, X-MQ-Persistence,
 X-MQ-Expiry, X-MQ-Put-DateTime, X-MQ-Reply-To-Queue, X-MQ-Reply-To-Queue-Manager,
-X-MQ-User-Id, X-MQ-Put-Appl-Name, X-MQ-Body-Truncated,
+X-MQ-User-Id, X-MQ-Put-Appl-Name,
 X-MQ-Usr-<имя>           по одному на свойство папки usr
 X-MQ-Prop-<папка.имя>    по одному на свойство прочих папок (jms.*, mcd.*, dlh.*)
 X-MQ-Properties          все свойства одним JSON-объектом, имена с точным регистром
 X-MQ-Encoded-Headers     какие значения заголовков URL-закодированы (не-ASCII)
 X-MQ-Properties-Omitted  появляется, если свойства не поместились в бюджет заголовков
-```
-
-### DELETE /queues/{queue}/messages/{msgId}
-
-То же самое, но сообщение **забирается** из очереди (destructive get). Ответ — само сообщение, так что ничего не теряется.
-
-### GET | DELETE /queues/{queue}/messages/next?waitSeconds=30&correlationId=...
-
-Первое сообщение очереди — или первое с `correlationId` — в том же виде, что и чтение одного сообщения. `GET` оставляет его в очереди, `DELETE` забирает. С `waitSeconds` (0..300, по умолчанию 0) вызов ждёт появления сообщения — так автотест дожидается, пока тестируемая система что-то положит; если за это время ничего не пришло — `404` с `MQRC_NO_MSG_AVAILABLE`.
-
-```bash
-# положили запрос — забираем ровно его ответ
-curl -X DELETE 'http://localhost:8080/queues/APP.REPLY.Q/messages/next?correlationId=414D5120...&waitSeconds=30'
 ```
 
 ### POST /queues/{queue}/messages
@@ -221,7 +227,7 @@ curl -X DELETE 'http://localhost:8080/queues/APP.REPLY.Q/messages/next?correlati
 
 ### DELETE /queues/{queue}/messages
 
-Очистить очередь — **необратимая операция**. Тела по сети не передаются (truncated get с нулевым буфером), поэтому очистка десятков тысяч сообщений занимает секунды. Ответ: `{"queue","purged","remaining"}`, где `remaining` — то, что успели положить во время очистки.
+Очистить очередь — **необратимая операция**. Тела по сети не передаются (truncated get с нулевым буфером), поэтому очистка десятков тысяч сообщений занимает секунды. Ответ: `{"queue","purged","remaining"}`, где `remaining` — то, что успели положить во время очистки. Через алиас глубина неизвестна: очистка идёт до опустошения очереди (не больше 100 000 сообщений), а `remaining` — `null`.
 
 ### POST /rpc?requestQueue=A&replyQueue=B&timeoutSeconds=30&correlation=msgId
 
@@ -258,7 +264,7 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 }'
 ```
 
-`PUT` создаёт респондер или заменяет его и идемпотентен: если отправить ту конфигурацию, с которой он уже работает, ничего не меняется — слушатель продолжает работать со своей статистикой и журналом, — поэтому подготовка тестов может вызывать его при каждом прогоне. `POST /responders` (с `name` в теле) только создаёт и отвечает `409`, если имя занято.
+`PUT` создаёт респондер или заменяет его и идемпотентен: если отправить ту конфигурацию, с которой он уже работает, ничего не меняется — слушатель продолжает работать со своей статистикой и журналом, — поэтому подготовка тестов может вызывать его при каждом прогоне. `POST /responders` (с `name` в теле) — прежняя форма «только создать»: отвечает `409`, если имя занято, и устарела в пользу `PUT`.
 
 | Поле | Обязательное | По умолчанию | Назначение |
 |---|---|---|---|
@@ -276,9 +282,11 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 
 `requestQueue` проверяется при создании респондера: опечатка, нехватка прав или очередь, из которой нельзя читать, отклоняются сразу (`404` / `403` / `400`). Если менеджер очередей в этот момент недоступен, респондер всё равно стартует и подключится, когда тот вернётся.
 
-**Матчинг стабов.** В WireMock уходит тело сообщения плюс заголовки `X-MQ-Operation`, `X-MQ-Queue`, `X-MQ-Message-Id`, `X-MQ-Correlation-Id`, `X-MQ-Message-Type`, `X-MQ-Format`, `X-MQ-Character-Set` (исходный CCSID), `X-MQ-Reply-To-Queue`, `X-MQ-Reply-To-Queue-Manager`, `X-MQ-Priority`, `X-MQ-Persistence`, `X-MQ-Put-Appl-Name`, `X-MQ-User-Id` и `X-MQ-Properties` — стабы можно матчить по URL, заголовку или телу. Текстовые тела перед вызовом перекодируются в UTF-8, поэтому матчеры по телу работают для сообщений в любом CCSID. Не-ASCII значения заголовков URL-кодируются и перечисляются в `X-MQ-Encoded-Headers`.
+**Контракт со стабом — это сам API: стаб получает сообщение так, как его отдаёт `GET /queues/{queue}/messages/{messageId}`, и отвечает так, как сообщение принимает `POST /queues/{queue}/messages`.**
 
-**Управление ответом.** Метаданные ответа стаб задаёт своими HTTP-заголовками: `X-MQ-Properties`, `X-MQ-Format`, `X-MQ-Character-Set`, `X-MQ-Message-Type`, `X-MQ-Expiry`. **HTTP 204 означает «промолчать»** — интеграция не отвечает вовсе, и так проверяется обработка таймаутов в тестируемой системе. Задержки, шаблоны ответов и сценарии — средствами самого WireMock (`fixedDelayMilliseconds`, `{{jsonPath request.body ...}}`, stateful-сценарии).
+- **Что получает стаб:** тело (текст перекодирован в UTF-8, поэтому матчеры по телу работают для сообщений в любом CCSID) и те же заголовки `X-MQ-*`, что отдаёт GET, — `X-MQ-Message-Id`, `X-MQ-Message-Type`, `X-MQ-Usr-<имя>`, `X-MQ-Properties`, … — плюс `X-MQ-Operation` и `X-MQ-Queue`. Стабы можно матчить по URL, заголовку или телу.
+- **Чем управляет стаб:** телом ответа и через заголовки ответа `X-MQ-*` — всем, что принимает POST: свойствами, форматом, CCSID, приоритетом, persistence, expiry. Ответ — `REPLY` с корреляцией по режиму `correlation` респондера; `X-MQ-Correlation-Id` или `X-MQ-Message-Type` от стаба её перекрывают — для негативных сценариев. Некорректный заголовок `X-MQ-*` от стаба — это `STUB_ERROR`.
+- **HTTP 204 означает «промолчать»** — интеграция не отвечает вовсе, и так проверяется обработка таймаутов в тестируемой системе. Задержки, шаблоны ответов и сценарии — средствами самого WireMock (`fixedDelayMilliseconds`, `{{jsonPath request.body ...}}`, stateful-сценарии).
 
 **Доставка.** Запрос забирается под syncpoint и коммитится вместе с ответом, поэтому сообщения не теряются:
 
@@ -299,7 +307,7 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 | Эндпоинт | Что делает |
 |---|---|
 | `PUT /responders/{name}` | Создать (`201`) или заменить (`200`); та же конфигурация ничего не меняет |
-| `POST /responders` | Только создать; `201` с `Location`, `409`, если имя занято |
+| `POST /responders` | Устаревшая форма «только создать»: `201` с `Location`, `409`, если имя занято |
 | `GET /responders` | Список всех с живой статистикой |
 | `GET /responders/{name}` | Статус одного; вывод можно отправить обратно в `PUT` как есть |
 | `GET /responders/{name}/journal?limit=50` | Последние доставки (хранится до 200) |
@@ -346,7 +354,7 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 - **Один менеджер очередей на процесс.** Для разных стендов поднимайте отдельные экземпляры.
 - Без `RESPONDERS_FILE` респондеры хранятся только в памяти.
 - Доставка у респондеров «хотя бы один раз»: если соединение оборвётся ровно в момент коммита ответа, запрос может быть обработан повторно и получить два ответа.
-- Ручные эндпоинты (`DELETE .../messages/{msgId}`, `/rpc`) работают вне syncpoint: забранное сообщение остаётся только в HTTP-ответе.
+- Ручные эндпоинты (`DELETE .../messages/{messageId}`, `/rpc`) работают вне syncpoint: забранное сообщение остаётся только в HTTP-ответе.
 - Browse читает первые 32 КБ каждого сообщения; за полным телом идите в эндпоинт одного сообщения.
 - Browse фильтрует только по CorrelId; поиск по тексту тела и значению свойства — в планах.
 - Очереди с символом `/` в имени через путь недоступны.
@@ -394,30 +402,44 @@ Issues и pull request'ы приветствуются, на английско�
 
 ## Структура проекта
 
+Пять пакетов в `me.waldemar.mqworkbench`, каждый зависит только от тех, что выше: `config` ← `mq` ← `codec` ← `responder` ← `http`.
+
 ```
-app/src/main/java/me/waldemar/
-├── MqApi.java               точка входа и HTTP-приложение: настройка Javalin/OpenAPI, маршруты, маппинг ошибок
-├── QueueRoutes.java         ручная работа с очередями: список, browse, put, get/consume, next, purge, rpc
-├── ResponderRoutes.java     эндпоинты респондеров: создание/замена, статус, журнал, сброс, удаление
-├── HeaderCodec.java         сообщение MQ <-> заголовки X-MQ-* и HTTP-тело, в обе стороны
-├── Params.java              строгий разбор параметров запроса
-├── ApiSecurity.java         контроль доступа: токен API, защита от межсайтовых запросов
-├── OpenApiDocs.java         достройка OpenAPI: разделы, авторизация, версия Swagger UI
-├── MqService.java           операции с очередями: список (PCF), browse/get/next/put/purge/rpc/queueInfo
-├── Messages.java            кодек MQMessage: MQMD, цепочки RFH2/MQDLH, работа с кодировками
-├── MqConnectionFactory.java соединение на каждый запрос (+ аутентификация MQCSP)
-├── AppConfig.java           конфигурация из CLI / переменных окружения / .env
-├── MqArgs.java              разбор аргументов командной строки
-├── StoredMessage.java       разобранное сообщение
-├── PutOptions.java          параметры отправки
-├── Responder.java           фоновый слушатель: очередь -> WireMock -> ответ
-├── ResponderConfig.java     конфигурация респондера и её валидация
-├── ResponderManager.java    реестр респондеров: создание, замена, остановка, проверка очереди
-├── ResponderStore.java      файл респондеров: чтение при старте, атомарная перезапись при изменении
-├── ResponderStatus.java     конфигурация респондера + живая статистика
-└── JournalEntry.java        одна доставка в журнале респондера
-app/src/test/java/me/waldemar/   unit-тесты, MQ не нужен
+app/src/main/java/me/waldemar/mqworkbench/
+├── MqWorkbench.java            точка входа: конфигурация -> компоненты -> HTTP
+├── config/                     откуда берутся настройки
+│   ├── AppConfig.java          CLI > переменные окружения > .env; неизвестные аргументы — ошибка
+│   ├── CliArgs.java            разбор --ключ=значение
+│   └── BuildInfo.java          версия из сборки
+├── mq/                         IBM MQ, без HTTP
+│   ├── MqConnectionFactory.java  соединение на операцию (+ MQCSP)
+│   ├── MqService.java          сообщения: browse, get (по MsgId или next, с ожиданием), put, purge, запрос-ответ
+│   ├── QueueDirectory.java     очереди как объекты: список (PCF), атрибуты (MQINQ), алиасы и удалённые
+│   ├── Messages.java           кодек MQMessage: MQMD, цепочки RFH2/MQDLH, кодировки
+│   ├── StoredMessage.java      разобранное сообщение
+│   └── PutOptions.java         что класть
+├── codec/                      сообщение MQ <-> HTTP, общий для API и для респондеров
+│   ├── HttpCodec.java          заголовки X-MQ-* и тело в обе стороны
+│   └── BadInput.java           ошибка клиента (400)
+├── responder/                  листенеры с WireMock
+│   ├── Responder.java          цикл MQ под syncpoint, одна доставка: вызов стаба, ответ, исход
+│   ├── ResponderManager.java   реестр: создание, замена, остановка, проверка очереди
+│   ├── ResponderStore.java     файл респондеров: чтение при старте, атомарная перезапись
+│   ├── ResponderConfig.java    конфигурация и её проверка
+│   ├── ResponderStatus.java    конфигурация + живая статистика
+│   └── JournalEntry.java       одна доставка в журнале
+└── http/                       Javalin
+    ├── HttpApp.java            сервер, OpenAPI/Swagger, маршруты
+    ├── QueueRoutes.java        эндпоинты ручной работы с очередями
+    ├── ResponderRoutes.java    эндпоинты респондеров
+    ├── ErrorMapping.java       исключения и коды MQ -> HTTP-статус
+    ├── ErrorResponse.java      тело ошибки
+    ├── ApiSecurity.java        токен API, защита от межсайтовых запросов
+    ├── OpenApiDocs.java        тексты разделов, таблицы заголовков X-MQ-*, общие ответы
+    └── Params.java             строгий разбор параметров запроса
+app/src/test/java/me/waldemar/mqworkbench/   unit-тесты, те же пакеты, MQ не нужен
 e2e/
+├── run.sh                   IBM MQ + WireMock в контейнерах, затем оба набора
 ├── e2e.py                   набор по основному API (65 проверок)
 └── responder-e2e.py         набор по респондерам (27 проверок)
 ```

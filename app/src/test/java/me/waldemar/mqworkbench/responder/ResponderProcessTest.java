@@ -1,0 +1,357 @@
+package me.waldemar.mqworkbench.responder;
+
+import me.waldemar.mqworkbench.config.AppConfig;
+import me.waldemar.mqworkbench.mq.Messages;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
+import me.waldemar.mqworkbench.mq.PutOptions;
+import me.waldemar.mqworkbench.mq.StoredMessage;
+
+import com.ibm.mq.MQException;
+import com.ibm.mq.MQMessage;
+import com.ibm.mq.constants.MQConstants;
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import me.waldemar.mqworkbench.responder.JournalEntry.Outcome;
+import me.waldemar.mqworkbench.responder.Responder.Disposition;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executors;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Обработка одной доставки респондером — без брокера: WireMock подменён HTTP-сервером из JDK,
+ * отправка ответа — сборщиком. Цикл MQ (get/commit/backout) здесь не участвует.
+ */
+class ResponderProcessTest {
+
+    private static final AppConfig MQ = new AppConfig("127.0.0.1", 1, "CH", "QM1", null, null, 0, null, null);
+    private static final byte[] MSG_ID = Messages.padId(Messages.fromHex("A1A2A3"));
+    private static final byte[] CORREL_ID = Messages.padId(Messages.fromHex("C1C2C3"));
+
+    /** Что ответить и что запомнить о запросе. */
+    interface Stub {
+        void handle(HttpExchange exchange) throws IOException;
+    }
+
+    private HttpServer wiremock;
+    private volatile Stub stub;
+    private final List<String> paths = new ArrayList<>();
+    private final List<Headers> headers = new ArrayList<>();
+    private final List<String> bodies = new ArrayList<>();
+    private final List<Object[]> sent = new ArrayList<>();
+
+    @BeforeEach
+    void startWiremock() throws IOException {
+        wiremock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        wiremock.setExecutor(Executors.newCachedThreadPool());
+        wiremock.createContext("/", exchange -> {
+            synchronized (paths) {
+                paths.add(exchange.getRequestURI().getRawPath());
+                headers.add(exchange.getRequestHeaders());
+                bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            }
+            stub.handle(exchange);
+        });
+        wiremock.start();
+    }
+
+    @AfterEach
+    void stopWiremock() {
+        wiremock.stop(0);
+    }
+
+    private String wiremockUrl() {
+        return "http://127.0.0.1:" + wiremock.getAddress().getPort();
+    }
+
+    private Responder responder(String url, String replyQueue, int timeoutSeconds) {
+        ResponderConfig cfg = new ResponderConfig("t", "REQ.Q", replyQueue, url, null, null, null,
+                timeoutSeconds, null).normalized();
+        cfg.validate();
+        return new Responder(cfg, new MqConnectionFactory(MQ));
+    }
+
+    private Responder responder() {
+        return responder(wiremockUrl(), "FALLBACK.REPLY.Q", 2);
+    }
+
+    private static MQMessage request(String body, Map<String, String> props, String replyToQueue, int report)
+            throws IOException {
+        PutOptions opts = new PutOptions(MQConstants.MQMT_REQUEST, null, null, null, MSG_ID, CORREL_ID,
+                replyToQueue, null, null, null, null, props);
+        MQMessage m = Messages.build(body.getBytes(StandardCharsets.UTF_8), opts);
+        m.report = report;
+        m.seek(0);
+        return m;
+    }
+
+    private static MQMessage request() throws IOException {
+        return request("{\"orderId\":42}", Map.of("operation", "CreateOrder"), "CLIENT.REPLY.Q", 0);
+    }
+
+    private Responder.ReplySender capture() {
+        return (reply, queue, queueManager) -> sent.add(new Object[]{reply, queue, queueManager});
+    }
+
+    private static Stub respond(int status, String body, String... headerPairs) {
+        return exchange -> {
+            for (int i = 0; i < headerPairs.length; i += 2) {
+                exchange.getResponseHeaders().add(headerPairs[i], headerPairs[i + 1]);
+            }
+            byte[] bytes = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, bytes.length == 0 ? -1 : bytes.length);
+            if (bytes.length > 0) exchange.getResponseBody().write(bytes);
+            exchange.close();
+        };
+    }
+
+    private static StoredMessage parsed(MQMessage reply) throws IOException {
+        reply.seek(0);
+        return Messages.parse(reply, false);
+    }
+
+    @Test
+    void repliesWithStubBodyPropertiesAndCorrelation() throws Exception {
+        stub = respond(200, "{\"result\":\"approved\"}", "Content-Type", "application/json",
+                "X-MQ-Properties", "{\"operation\":\"CreateOrderResponse\"}");
+        Responder r = responder();
+
+        assertEquals(Disposition.COMMIT, r.process(request(), capture()));
+
+        assertEquals(List.of("/mq/CreateOrder"), paths);
+        Headers h = headers.get(0);
+        assertEquals("REQ.Q", h.getFirst("X-MQ-Queue"));
+        assertEquals("REQUEST", h.getFirst("X-MQ-Message-Type"));
+        assertEquals("CLIENT.REPLY.Q", h.getFirst("X-MQ-Reply-To-Queue"));
+        assertEquals(Messages.hex(MSG_ID), h.getFirst("X-MQ-Message-Id"));
+        assertEquals("{\"orderId\":42}", bodies.get(0));
+
+        assertEquals(1, sent.size());
+        assertEquals("CLIENT.REPLY.Q", sent.get(0)[1], "reply goes to the request's ReplyToQ");
+        StoredMessage reply = parsed((MQMessage) sent.get(0)[0]);
+        assertEquals("{\"result\":\"approved\"}", new String(reply.body(), StandardCharsets.UTF_8));
+        assertEquals(MQConstants.MQMT_REPLY, reply.messageType());
+        assertArrayEquals(MSG_ID, reply.correlationId(), "standard correlation: CorrelId = request MsgId");
+        assertEquals(Map.of("operation", "CreateOrderResponse"), reply.properties());
+
+        ResponderStatus s = r.status();
+        assertEquals(1, s.received());
+        assertEquals(1, s.replied());
+        assertEquals(0, s.errors());
+        JournalEntry e = r.journal(10).get(0);
+        assertEquals(Outcome.REPLIED, e.outcome());
+        assertEquals(200, e.stub().status());
+        assertEquals("CLIENT.REPLY.Q", e.reply().queue());
+        assertEquals("CreateOrder", e.operation());
+        assertEquals("{\"orderId\":42}", e.request().bodyPreview());
+    }
+
+    @Test
+    void passCorrelIdReportFlagIsHonored() throws Exception {
+        stub = respond(200, "ok");
+        Responder r = responder();
+        r.process(request("x", Map.of("operation", "Op"), "CLIENT.REPLY.Q", MQConstants.MQRO_PASS_CORREL_ID),
+                capture());
+        assertArrayEquals(CORREL_ID, parsed((MQMessage) sent.get(0)[0]).correlationId());
+    }
+
+    @Test
+    void status204MeansSilence() throws Exception {
+        stub = respond(204, null);
+        Responder r = responder();
+        assertEquals(Disposition.COMMIT, r.process(request(), capture()));
+        assertTrue(sent.isEmpty());
+        assertEquals(1, r.status().silenced());
+        assertEquals(Outcome.SILENCED, r.journal(1).get(0).outcome());
+    }
+
+    @Test
+    void unmatchedStubKeepsWiremockNearMissReport() throws Exception {
+        stub = respond(404, "Request was not matched\n=======================\nClosest stub: /mq/CreateOrdr",
+                "Content-Type", "text/plain");
+        Responder r = responder();
+
+        assertEquals(Disposition.COMMIT, r.process(request(), capture()), "a non-2xx is final: message dropped");
+        assertTrue(sent.isEmpty());
+        assertEquals(1, r.status().errors());
+        assertTrue(r.status().lastError().contains("404"), r.status().lastError());
+        assertTrue(r.status().lastError().contains("Request was not matched"), r.status().lastError());
+        JournalEntry e = r.journal(1).get(0);
+        assertEquals(Outcome.STUB_ERROR, e.outcome());
+        assertTrue(e.stub().bodyPreview().contains("Closest stub: /mq/CreateOrdr"), e.stub().bodyPreview());
+    }
+
+    @Test
+    void noReplyQueueDropsTheMessage() throws Exception {
+        stub = respond(200, "ok");
+        Responder r = responder(wiremockUrl(), null, 2);
+        assertEquals(Disposition.COMMIT, r.process(request("x", Map.of(), null, 0), capture()));
+        assertTrue(sent.isEmpty());
+        assertEquals(Outcome.NO_REPLY_QUEUE, r.journal(1).get(0).outcome());
+        assertEquals(1, r.status().errors());
+    }
+
+    @Test
+    void unreachableWiremockKeepsMessagesInTheQueueWithoutGivingUp() throws Exception {
+        int closedPort;
+        try (ServerSocket s = new ServerSocket(0)) {
+            closedPort = s.getLocalPort();
+        }
+        Responder r = responder("http://127.0.0.1:" + closedPort, "R.Q", 2);
+        for (int i = 0; i < Responder.MAX_ATTEMPTS + 2; i++) {
+            assertEquals(Disposition.BACKOUT, r.process(request(), capture()), "attempt " + (i + 1));
+        }
+        ResponderStatus s = r.status();
+        assertEquals("STUB_UNAVAILABLE", s.state());
+        assertEquals(1, s.received(), "redeliveries of one message count once");
+        assertEquals(Responder.MAX_ATTEMPTS + 2, s.retried());
+        assertEquals(0, s.errors());
+        assertEquals(Outcome.STUB_UNAVAILABLE, r.journal(1).get(0).outcome());
+    }
+
+    @Test
+    void slowStubIsRetriedThenDropped() throws Exception {
+        stub = exchange -> {
+            try {
+                Thread.sleep(1_500);
+            } catch (InterruptedException ignored) {
+                // сервер останавливается
+            }
+            respond(200, "late").handle(exchange);
+        };
+        Responder r = responder(wiremockUrl(), "R.Q", 1);
+
+        List<Disposition> dispositions = new ArrayList<>();
+        for (int i = 0; i < Responder.MAX_ATTEMPTS; i++) dispositions.add(r.process(request(), capture()));
+
+        assertEquals(List.of(Disposition.BACKOUT, Disposition.BACKOUT, Disposition.COMMIT), dispositions);
+        List<JournalEntry> journal = r.journal(10);
+        assertEquals(Outcome.GAVE_UP, journal.get(0).outcome());
+        assertEquals(3, journal.get(0).attempt());
+        assertEquals(Outcome.RETRYING, journal.get(1).outcome());
+        assertEquals(1, journal.get(2).attempt());
+        ResponderStatus s = r.status();
+        assertEquals(1, s.received());
+        assertEquals(2, s.retried());
+        assertEquals(1, s.errors());
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test
+    void failedReplyPutIsRetried() throws Exception {
+        stub = respond(200, "ok");
+        Responder r = responder();
+        Responder.ReplySender failing = (reply, q, qm) -> {
+            throw new MQException(MQConstants.MQCC_FAILED, MQConstants.MQRC_Q_FULL, this);
+        };
+        assertEquals(Disposition.BACKOUT, r.process(request(), failing));
+        JournalEntry e = r.journal(1).get(0);
+        assertEquals(Outcome.RETRYING, e.outcome());
+        assertTrue(e.error().contains("MQRC_Q_FULL"), e.error());
+    }
+
+    @Test
+    void lostConnectionWhileReplyingIsLeftToTheMqLoop() throws Exception {
+        stub = respond(200, "ok");
+        Responder r = responder();
+        Responder.ReplySender broken = (reply, q, qm) -> {
+            throw new MQException(MQConstants.MQCC_FAILED, MQConstants.MQRC_CONNECTION_BROKEN, this);
+        };
+        assertThrows(MQException.class, () -> r.process(request(), broken));
+        assertEquals(Outcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
+        assertEquals(0, r.status().errors());
+    }
+
+    @Test
+    void nonAsciiOperationStillReachesTheStub() throws Exception {
+        stub = respond(200, "ok");
+        Responder r = responder();
+        assertEquals(Disposition.COMMIT,
+                r.process(request("x", Map.of("operation", "Создать заказ"), "R.Q", 0), capture()));
+        assertEquals("/mq/%D0%A1%D0%BE%D0%B7%D0%B4%D0%B0%D1%82%D1%8C%20%D0%B7%D0%B0%D0%BA%D0%B0%D0%B7",
+                paths.get(0));
+        assertTrue(headers.get(0).getFirst("X-MQ-Encoded-Headers").contains("X-MQ-Operation"));
+        assertEquals(Outcome.REPLIED, r.journal(1).get(0).outcome());
+    }
+
+    @Test
+    void stoppingResponderReturnsMessageWithoutCallingTheStub() throws Exception {
+        stub = respond(200, "ok");
+        Responder r = responder();
+        r.stop();
+        assertEquals(Disposition.BACKOUT, r.process(request(), capture()));
+        assertTrue(paths.isEmpty());
+        assertEquals(Outcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
+    }
+
+    @Test
+    void interruptDuringStubCallReturnsMessageAtOnce() throws Exception {
+        stub = exchange -> {
+            try {
+                Thread.sleep(5_000);
+            } catch (InterruptedException ignored) {
+                // сервер останавливается
+            }
+            respond(200, "late").handle(exchange);
+        };
+        Responder r = responder(wiremockUrl(), "R.Q", 10);
+        Disposition[] result = new Disposition[1];
+        // stop() прерывает поток респондера — здесь его роль играет t
+        Thread t = Thread.ofVirtual().start(() -> {
+            try {
+                result[0] = r.process(request(), capture());
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        Thread.sleep(500);
+        long started = System.nanoTime();
+        t.interrupt();
+        t.join(3_000);
+
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 2_000, "does not wait for the slow stub");
+        assertEquals(Disposition.BACKOUT, result[0]);
+        assertEquals(Outcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test
+    void resetZeroesCountersAndJournal() throws Exception {
+        stub = respond(404, "no");
+        Responder r = responder();
+        r.process(request(), capture());
+        r.reset();
+        ResponderStatus s = r.status();
+        assertEquals(0, s.received());
+        assertEquals(0, s.errors());
+        assertNull(s.lastError());
+        assertTrue(r.journal(10).isEmpty());
+    }
+
+    @Test
+    void journalKeepsNewestEntriesUpToCapacity() throws Exception {
+        stub = respond(204, null);
+        Responder r = responder();
+        for (int i = 0; i < Responder.JOURNAL_CAPACITY + 5; i++) {
+            r.process(request("m" + i, Map.of("operation", "Op"), "R.Q", 0), capture());
+        }
+        List<JournalEntry> journal = r.journal(Responder.JOURNAL_CAPACITY + 50);
+        assertEquals(Responder.JOURNAL_CAPACITY, journal.size());
+        assertEquals("m" + (Responder.JOURNAL_CAPACITY + 4), journal.get(0).request().bodyPreview());
+    }
+}

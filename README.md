@@ -111,7 +111,13 @@ Without a token the API is open to anyone who can reach the port — fine on a l
 
 ## API
 
-Interactive docs: **`/swagger`** — generated from annotations at build time, so it cannot drift from the code. Operations are grouped by the two jobs the service does: **queues** (manual work with queues and messages, request-reply) and **responders** (WireMock-backed listeners). Machine-readable spec: `/openapi.json`.
+Interactive docs: **`/swagger`** — generated from annotations at build time, so it cannot drift from the code. Machine-readable spec: `/openapi.json`. 16 operations, grouped by the two jobs the service does:
+
+| Section | Operations |
+|---|---|
+| **queues** — manual work | `GET /queues` · `GET /queues/{queue}` · `GET`/`POST`/`DELETE /queues/{queue}/messages` (browse / put / purge) · `GET`/`DELETE /queues/{queue}/messages/{messageId}` (read / consume one, `next` = the first one) · `POST /rpc` |
+| **responders** — WireMock-backed listeners | `PUT`/`GET`/`DELETE /responders/{name}` · `GET /responders` · `GET /responders/{name}/journal` · `POST /responders/{name}/reset` · `POST /responders` (deprecated, use `PUT`) |
+| **service** | `GET /health` |
 
 ### GET /health
 
@@ -119,7 +125,7 @@ Opens and closes a connection to the queue manager. `200` with `{"status","qmgr"
 
 ### GET /queues?name=DEV.*
 
-The queues of the queue manager, by name: `type` (`LOCAL`, `ALIAS`, `REMOTE`, `MODEL`), `depth`, `maxDepth`, open counts and inhibit flags for local queues, `target` for aliases and remote queues. `name` is a queue name or a generic name with a trailing `*` (default `*`); `SYSTEM.*` queues are left out unless `includeSystem=true`.
+The queues of the queue manager, sorted by name, each in the same shape as `GET /queues/{queue}` returns. `name` is a queue name or a generic name with a trailing `*` (default `*`); `SYSTEM.*` queues are left out unless `includeSystem=true`.
 
 This uses the PCF command `MQCMD_INQUIRE_Q`, which needs more than queue access. Without these permissions the answer is `403` with an explanation in `cause`; every other endpoint still works. If the command server does not answer, the answer is `502`. The set below is checked against `icr.io/ibm-messaging/mq` (replace `app` and `DEV.**` with your user and queues):
 
@@ -134,7 +140,7 @@ Queues the user may not display are silently left out by the queue manager. Note
 
 ### GET /queues/{queue}
 
-Queue attributes: `depth`, `maxDepth`, `maxMessageLength`, `openInputCount`, `openOutputCount`, `getInhibited`, `putInhibited`. Local queues only — remote queues and aliases cannot be inquired and return `400`.
+`queue`, `type` (`LOCAL`, `ALIAS`, `REMOTE`, `MODEL`), `description`, `depth`, `maxDepth`, `maxMessageLength`, `openInputCount`, `openOutputCount`, `getInhibited`, `putInhibited`, and for an alias or remote queue `target` (plus `targetQueueManager`) — where it leads. Fields that do not apply to the type are `null`; depth exists for local queues only. Plain MQINQ: it needs inquire permission on the queue, not PCF.
 
 ### GET /queues/{queue}/messages?limit=200&correlationId=...
 
@@ -151,7 +157,7 @@ Browse reads only the first 32 KB of each message — enough for the preview and
 
 `correlationId` (hex) keeps only the messages with that CorrelId; the queue manager does the matching, so it stays fast on deep queues.
 
-Message order is whatever MQ delivers — with the default `MSGDLVSQ(PRIORITY)` higher-priority messages come first, not the order they were put.
+Message order is whatever MQ delivers — with the default `MSGDLVSQ(PRIORITY)` higher-priority messages come first, not the order they were put. Browsing works through an alias; `depth` is then `null`.
 
 **Paging.** While `moreAvailable` is true, repeat with `after=<nextAfter>`:
 
@@ -162,35 +168,35 @@ curl 'http://localhost:8080/queues/DEV.QUEUE.1/messages?limit=100&after=414D5120
 
 If the `after` message has been consumed meanwhile, the call returns `404` — restart paging from the beginning.
 
-### GET /queues/{queue}/messages/{msgId}
+### GET | DELETE /queues/{queue}/messages/{messageId}
 
-One message by MsgId (hex), **without consuming it**. The message body is the response body: text is transcoded to UTF-8 with a sniffed `Content-Type`; binary comes as `application/octet-stream`. `?raw=true` returns the bytes exactly as stored.
+One message. `{messageId}` is a MsgId in hex — or `next` for the first message of the queue. `GET` leaves it on the queue, `DELETE` **consumes** it (the response is the message itself, so nothing is lost).
 
-Metadata comes back as response headers — the same names POST accepts, so copying them reproduces the message:
+| Parameter | Meaning |
+|---|---|
+| `correlationId` | Only a message with this CorrelId (hex) |
+| `waitSeconds` | Wait up to this long for a matching message, 0..300 (default 0) — how a test waits until the system under test has put something |
+| `raw` | `true` — the stored bytes as `application/octet-stream`, no transcoding |
+
+Nothing matching (within the wait) is `404` with `MQRC_NO_MSG_AVAILABLE` and an explanation in `cause`.
+
+```bash
+# put a request, then collect exactly its reply
+curl -X DELETE 'http://localhost:8080/queues/APP.REPLY.Q/messages/next?correlationId=414D5120...&waitSeconds=30'
+```
+
+The message body is the response body: text is transcoded to UTF-8 with a sniffed `Content-Type`; binary comes as `application/octet-stream`. Metadata comes back as response headers — the same names POST accepts, so copying them reproduces the message:
 
 ```
 X-MQ-Message-Id, X-MQ-Correlation-Id, X-MQ-Message-Type, X-MQ-Format (body format),
 X-MQ-Mqmd-Format, X-MQ-Character-Set, X-MQ-Encoding, X-MQ-Priority, X-MQ-Persistence,
 X-MQ-Expiry, X-MQ-Put-DateTime, X-MQ-Reply-To-Queue, X-MQ-Reply-To-Queue-Manager,
-X-MQ-User-Id, X-MQ-Put-Appl-Name, X-MQ-Body-Truncated,
+X-MQ-User-Id, X-MQ-Put-Appl-Name,
 X-MQ-Usr-<name>          one per usr-folder property
 X-MQ-Prop-<folder.name>  one per property of another folder (jms.*, mcd.*, dlh.*)
 X-MQ-Properties          all properties as one JSON object, names case-exact
 X-MQ-Encoded-Headers     which header values are URL-encoded (non-ASCII)
 X-MQ-Properties-Omitted  present when properties did not fit the header budget
-```
-
-### DELETE /queues/{queue}/messages/{msgId}
-
-Same, but the message is **consumed** (destructive get). The response is the message itself, so nothing is lost.
-
-### GET | DELETE /queues/{queue}/messages/next?waitSeconds=30&correlationId=...
-
-The first message of the queue — or the first with `correlationId` — returned like the single-message GET. `GET` leaves it on the queue, `DELETE` consumes it. With `waitSeconds` (0..300, default 0) the call waits for a message to arrive, which is how a test waits until the system under test has put something; nothing within the wait is `404` with `MQRC_NO_MSG_AVAILABLE`.
-
-```bash
-# put a request, then collect exactly its reply
-curl -X DELETE 'http://localhost:8080/queues/APP.REPLY.Q/messages/next?correlationId=414D5120...&waitSeconds=30'
 ```
 
 ### POST /queues/{queue}/messages
@@ -221,7 +227,7 @@ MQ itself rejects `X-MQ-Message-Type: REQUEST` without `X-MQ-Reply-To-Queue` —
 
 ### DELETE /queues/{queue}/messages
 
-Purge the queue — **destructive and irreversible**. Bodies are not transferred over the network (truncated get with a zero buffer), so clearing tens of thousands of messages takes seconds. Response: `{"queue","purged","remaining"}`; `remaining` counts anything produced while the purge ran.
+Purge the queue — **destructive and irreversible**. Bodies are not transferred over the network (truncated get with a zero buffer), so clearing tens of thousands of messages takes seconds. Response: `{"queue","purged","remaining"}`; `remaining` counts anything produced while the purge ran. Through an alias the depth is unknown: the purge runs until the queue is empty (at most 100 000 messages) and `remaining` is `null`.
 
 ### POST /rpc?requestQueue=A&replyQueue=B&timeoutSeconds=30&correlation=msgId
 
@@ -258,7 +264,7 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 }'
 ```
 
-`PUT` creates the responder or replaces it, and is idempotent: sending the configuration it already runs with changes nothing — the listener keeps running with its statistics and journal — so test setup can call it on every run. `POST /responders` (with `name` in the body) creates only and answers `409` if the name is taken.
+`PUT` creates the responder or replaces it, and is idempotent: sending the configuration it already runs with changes nothing — the listener keeps running with its statistics and journal — so test setup can call it on every run. `POST /responders` (with `name` in the body) is the older create-only form: it answers `409` if the name is taken and is deprecated in favour of `PUT`.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
@@ -276,9 +282,11 @@ Replies honor the (`ReplyToQ`, `ReplyToQMgr`) pair, so request-reply across queu
 
 `requestQueue` is checked when the responder is created: a typo, a missing permission or a queue that cannot be read is rejected at once (`404` / `403` / `400`). If the queue manager is down at that moment, the responder starts anyway and connects when it is back.
 
-**Matching stubs.** The WireMock call carries the message body plus headers `X-MQ-Operation`, `X-MQ-Queue`, `X-MQ-Message-Id`, `X-MQ-Correlation-Id`, `X-MQ-Message-Type`, `X-MQ-Format`, `X-MQ-Character-Set` (the original CCSID), `X-MQ-Reply-To-Queue`, `X-MQ-Reply-To-Queue-Manager`, `X-MQ-Priority`, `X-MQ-Persistence`, `X-MQ-Put-Appl-Name`, `X-MQ-User-Id` and `X-MQ-Properties`, so stubs can match on URL, header or body. Text bodies are transcoded to UTF-8 before the call, which keeps body matchers working for messages in any CCSID. Non-ASCII header values are URL-encoded and listed in `X-MQ-Encoded-Headers`.
+**The contract with the stub is the API itself: the stub receives the message like `GET /queues/{queue}/messages/{messageId}` returns it, and answers like `POST /queues/{queue}/messages` accepts one.**
 
-**Controlling the reply.** The stub sets reply metadata through its own response headers: `X-MQ-Properties`, `X-MQ-Format`, `X-MQ-Character-Set`, `X-MQ-Message-Type`, `X-MQ-Expiry`. **HTTP 204 means stay silent** — the integration never answers, which is how you test timeout handling in the system under test. Delays, response templates and scenarios come from WireMock itself (`fixedDelayMilliseconds`, `{{jsonPath request.body ...}}`, stateful scenarios).
+- **What the stub receives:** the body (text transcoded to UTF-8, so body matchers work for messages in any CCSID) and the same `X-MQ-*` headers a GET returns — `X-MQ-Message-Id`, `X-MQ-Message-Type`, `X-MQ-Usr-<name>`, `X-MQ-Properties`, … — plus `X-MQ-Operation` and `X-MQ-Queue`. Stubs can match on URL, header or body.
+- **What the stub controls:** the reply body, and through `X-MQ-*` response headers everything a POST accepts — properties, format, CCSID, priority, persistence, expiry. The reply is a `REPLY` correlated by the responder's `correlation` mode; `X-MQ-Correlation-Id` or `X-MQ-Message-Type` from the stub override that, for negative scenarios. An invalid `X-MQ-*` header from the stub is a `STUB_ERROR`.
+- **HTTP 204 means stay silent** — the integration never answers, which is how you test timeout handling in the system under test. Delays, response templates and scenarios come from WireMock itself (`fixedDelayMilliseconds`, `{{jsonPath request.body ...}}`, stateful scenarios).
 
 **Delivery.** The request is taken under syncpoint and committed together with the reply, so a message is never lost:
 
@@ -299,7 +307,7 @@ Replies honor the (`ReplyToQ`, `ReplyToQMgr`) pair, so request-reply across queu
 | Endpoint | What it does |
 |---|---|
 | `PUT /responders/{name}` | Create (`201`) or replace (`200`); the same configuration changes nothing |
-| `POST /responders` | Create only; `201` with `Location`, `409` if the name is taken |
+| `POST /responders` | Deprecated create-only form: `201` with `Location`, `409` if the name is taken |
 | `GET /responders` | List all with live statistics |
 | `GET /responders/{name}` | Status of one; the output can be sent back to `PUT` as is |
 | `GET /responders/{name}/journal?limit=50` | Recent deliveries (up to 200 kept) |
@@ -346,7 +354,7 @@ All errors are JSON: `{"error","details","mqCompletionCode","mqReasonCode","caus
 - **One queue manager per process.** Point separate instances at separate stands.
 - Without `RESPONDERS_FILE`, responders are held in memory only.
 - Responder delivery is at-least-once: if the connection breaks exactly while the reply is being committed, the request may be processed again and answered twice.
-- The manual endpoints (`DELETE .../messages/{msgId}`, `/rpc`) work outside syncpoint: a consumed message lives on in the HTTP response only.
+- The manual endpoints (`DELETE .../messages/{messageId}`, `/rpc`) work outside syncpoint: a consumed message lives on in the HTTP response only.
 - Browse reads the first 32 KB of each message; use the single-message endpoint for the full payload.
 - Browse filters only by CorrelId; searching by body text or property value is on the roadmap.
 - Queue names containing `/` cannot be addressed through the path.
@@ -394,30 +402,44 @@ Issues and pull requests are welcome, in English or Russian. Please keep the two
 
 ## Project layout
 
+Five packages under `me.waldemar.mqworkbench`, each depending only on the ones above it: `config` ← `mq` ← `codec` ← `responder` ← `http`.
+
 ```
-app/src/main/java/me/waldemar/
-├── MqApi.java               entry point and HTTP app: Javalin/OpenAPI setup, routes, error mapping
-├── QueueRoutes.java         manual queue work: list, browse, put, get/consume, next, purge, rpc
-├── ResponderRoutes.java     responder endpoints: create/replace, status, journal, reset, delete
-├── HeaderCodec.java         MQ message <-> X-MQ-* headers and HTTP body, both directions
-├── Params.java              strict query-parameter parsing
-├── ApiSecurity.java         access control: API token, cross-site request protection
-├── OpenApiDocs.java         OpenAPI post-processing: sections, security, Swagger UI version
-├── MqService.java           queue operations: list (PCF), browse/get/next/put/purge/rpc/queueInfo
-├── Messages.java            MQMessage codec: MQMD, RFH2/MQDLH chains, CCSID handling
-├── MqConnectionFactory.java per-request connections (+ MQCSP authentication)
-├── AppConfig.java           configuration from CLI / env / .env
-├── MqArgs.java              CLI argument parser
-├── StoredMessage.java       a parsed message
-├── PutOptions.java          put parameters
-├── Responder.java           background listener: queue -> WireMock -> reply
-├── ResponderConfig.java     responder configuration and validation
-├── ResponderManager.java    responder registry: create, replace, stop, queue check
-├── ResponderStore.java      responders file: load on start, atomic rewrite on change
-├── ResponderStatus.java     responder configuration + live statistics
-└── JournalEntry.java        one delivery in a responder's journal
-app/src/test/java/me/waldemar/   unit tests, no MQ needed
+app/src/main/java/me/waldemar/mqworkbench/
+├── MqWorkbench.java            entry point: configuration -> components -> HTTP
+├── config/                     where settings come from
+│   ├── AppConfig.java          CLI > environment > .env; unknown options are an error
+│   ├── CliArgs.java            --key=value parser
+│   └── BuildInfo.java          version from the build
+├── mq/                         IBM MQ, no HTTP
+│   ├── MqConnectionFactory.java  a connection per operation (+ MQCSP)
+│   ├── MqService.java          messages: browse, get (by MsgId or next, with waiting), put, purge, request-reply
+│   ├── QueueDirectory.java     queues as objects: list (PCF), attributes (MQINQ), aliases and remote queues
+│   ├── Messages.java           MQMessage codec: MQMD, RFH2/MQDLH chains, CCSIDs
+│   ├── StoredMessage.java      a parsed message
+│   └── PutOptions.java         what to put
+├── codec/                      MQ message <-> HTTP, used by the API and by responders alike
+│   ├── HttpCodec.java          X-MQ-* headers and the body, both directions
+│   └── BadInput.java           a client error (400)
+├── responder/                  WireMock-backed listeners
+│   ├── Responder.java          MQ loop under syncpoint, one delivery: stub call, reply, outcome
+│   ├── ResponderManager.java   registry: create, replace, stop, queue check
+│   ├── ResponderStore.java     responders file: load on start, atomic rewrite on change
+│   ├── ResponderConfig.java    configuration and validation
+│   ├── ResponderStatus.java    configuration + live statistics
+│   └── JournalEntry.java       one delivery in the journal
+└── http/                       Javalin
+    ├── HttpApp.java            server, OpenAPI/Swagger, routes
+    ├── QueueRoutes.java        manual queue work endpoints
+    ├── ResponderRoutes.java    responder endpoints
+    ├── ErrorMapping.java       exceptions and MQ reason codes -> HTTP status
+    ├── ErrorResponse.java      the error body
+    ├── ApiSecurity.java        API token, cross-site request protection
+    ├── OpenApiDocs.java        section texts, X-MQ-* header tables, common responses
+    └── Params.java             strict query-parameter parsing
+app/src/test/java/me/waldemar/mqworkbench/   unit tests, same packages, no MQ needed
 e2e/
+├── run.sh                   IBM MQ + WireMock in containers, then both suites
 ├── e2e.py                   core API suite (65 checks)
 └── responder-e2e.py         responder suite (27 checks)
 ```

@@ -33,7 +33,7 @@ java {
 }
 
 application {
-    mainClass = "me.waldemar.MqApi"
+    mainClass = "me.waldemar.mqworkbench.MqWorkbench"
 }
 
 // версия (gradle.properties, в релизе — -Pversion=<тег>) попадает в jar: /health и OpenAPI берут её оттуда
