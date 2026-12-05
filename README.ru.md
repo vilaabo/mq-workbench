@@ -121,7 +121,16 @@ curl -H "Authorization: Bearer $API_TOKEN" http://stand:8080/responders
 
 Очереди менеджера по имени: `type` (`LOCAL`, `ALIAS`, `REMOTE`, `MODEL`), у локальных — `depth`, `maxDepth`, счётчики открытий и флаги запрета, у алиасов и удалённых — `target`. `name` — имя очереди или generic-имя со `*` в конце (по умолчанию `*`); очереди `SYSTEM.*` скрыты, пока не передан `includeSystem=true`.
 
-Работает через PCF-команду `MQCMD_INQUIRE_Q`, которой нужно больше, чем доступ к очередям: put в `SYSTEM.ADMIN.COMMAND.QUEUE`, get и dsp в `SYSTEM.DEFAULT.MODEL.QUEUE`, dsp на очереди. Без этих прав ответ — `403` с объяснением в `cause`; остальные эндпоинты работают как обычно. Если командный сервер не ответил — `502`.
+Работает через PCF-команду `MQCMD_INQUIRE_Q`, которой нужно больше, чем доступ к очередям. Без этих прав ответ — `403` с объяснением в `cause`; остальные эндпоинты работают как обычно. Если командный сервер не ответил — `502`. Набор ниже проверен на `icr.io/ibm-messaging/mq` (подставьте своего пользователя вместо `app` и свои очереди вместо `DEV.**`):
+
+```
+SET AUTHREC OBJTYPE(QMGR) PRINCIPAL('app') AUTHADD(DSP)
+SET AUTHREC PROFILE('SYSTEM.ADMIN.COMMAND.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(PUT,INQ,DSP)
+SET AUTHREC PROFILE('SYSTEM.DEFAULT.MODEL.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(GET,INQ,DSP)
+SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
+```
+
+Очереди, которые пользователь не вправе видеть, менеджер очередей молча не включает в список. MQ применяет самый конкретный подходящий профиль: запись `DEV.**` без `DSP` скроет `DEV.QUEUE.1`, даже если `**` это право даёт.
 
 ### GET /queues/{queue}
 

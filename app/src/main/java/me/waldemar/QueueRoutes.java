@@ -50,9 +50,11 @@ class QueueRoutes {
             description = "Queues of the queue manager, by name: type, current depth and limits for local "
                     + "queues, the target of aliases and remote queues. `SYSTEM.*` queues are left out unless "
                     + "`includeSystem=true`.\n\n"
-                    + "Uses the PCF command MQCMD_INQUIRE_Q, which needs more than queue access: put on "
-                    + "SYSTEM.ADMIN.COMMAND.QUEUE, get and dsp on SYSTEM.DEFAULT.MODEL.QUEUE, dsp on the queues. "
-                    + "Without them the answer is 403 with that explanation; the other endpoints still work.",
+                    + "Uses the PCF command MQCMD_INQUIRE_Q, which needs more than queue access: dsp on the queue "
+                    + "manager, put and inq on SYSTEM.ADMIN.COMMAND.QUEUE, get and dsp on "
+                    + "SYSTEM.DEFAULT.MODEL.QUEUE. Without them the answer is 403 with that explanation; the other "
+                    + "endpoints still work. Queues the MQ user may not display (no dsp) are left out of the list "
+                    + "by the queue manager itself.",
             tags = "queues",
             queryParams = {
                     @OpenApiParam(name = "name",

@@ -76,7 +76,9 @@ public class MqService {
 
     /**
      * Список очередей командой PCF MQCMD_INQUIRE_Q. Нужны права, которых у прикладного пользователя может
-     * не быть: put в SYSTEM.ADMIN.COMMAND.QUEUE, get и dsp в SYSTEM.DEFAULT.MODEL.QUEUE, dsp на очереди.
+     * не быть (проверено на icr.io/ibm-messaging/mq): dsp на менеджер очередей, put и inq в
+     * SYSTEM.ADMIN.COMMAND.QUEUE, get и dsp в SYSTEM.DEFAULT.MODEL.QUEUE, dsp на очереди. Очереди без dsp
+     * командный сервер молча не показывает — действует самый конкретный профиль (DEV.** перекрывает **).
      */
     public List<QueueSummary> listQueues(String genericName) throws MQException, IOException {
         return mq.withQueueManager(qMgr -> {
@@ -176,9 +178,9 @@ public class MqService {
     private static RuntimeException adminFailure(MQDataException e, String what) {
         MQException mq = new MQException(e.completionCode, e.reasonCode, e);
         if (e.reasonCode == MQConstants.MQRC_NOT_AUTHORIZED) {
-            return new AdminCommandFailed("Listing queues uses PCF commands; the MQ user needs put on "
-                    + "SYSTEM.ADMIN.COMMAND.QUEUE, get and dsp on SYSTEM.DEFAULT.MODEL.QUEUE and dsp on the queues",
-                    mq);
+            return new AdminCommandFailed("Listing queues uses PCF commands; the MQ user needs dsp on the queue "
+                    + "manager, put and inq on SYSTEM.ADMIN.COMMAND.QUEUE, get and dsp on SYSTEM.DEFAULT.MODEL.QUEUE, "
+                    + "and dsp on the queues to list", mq);
         }
         if (e.reasonCode == MQConstants.MQRC_NO_MSG_AVAILABLE) {
             return new AdminCommandFailed("The command server did not answer within " + PCF_WAIT_SECONDS

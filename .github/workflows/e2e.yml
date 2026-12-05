@@ -38,6 +38,14 @@ jobs:
           done
           cat mqwb.log
           exit 1
+      - name: Grant app the PCF permissions GET /queues needs
+        run: |
+          docker exec -i ${{ job.services.mq.id }} bash -c 'runmqsc QM1' <<'MQSC'
+          SET AUTHREC OBJTYPE(QMGR) PRINCIPAL('app') AUTHADD(DSP)
+          SET AUTHREC PROFILE('SYSTEM.ADMIN.COMMAND.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(PUT,INQ,DSP)
+          SET AUTHREC PROFILE('SYSTEM.DEFAULT.MODEL.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(GET,INQ,DSP)
+          SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
+          MQSC
       - run: python3 e2e/e2e.py
       - run: python3 e2e/responder-e2e.py
       - if: always()

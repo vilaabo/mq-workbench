@@ -323,8 +323,9 @@ check("purge 5 (после пагинации)", json.loads(bd)["purged"] == 5, 
 # 23. Список очередей (PCF). У пользователя может не быть прав на PCF — тогда 403 с объяснением
 st, hd, bd = call("GET", "/queues?name=DEV.*")
 if st == 200:
-    names = [q["name"] for q in json.loads(bd)["queues"]]
-    check("список очередей содержит DEV.QUEUE.1", "DEV.QUEUE.1" in names, names)
+    q1 = next((q for q in json.loads(bd)["queues"] if q["name"] == "DEV.QUEUE.1"), None)
+    check("список очередей: DEV.QUEUE.1 — LOCAL с глубиной",
+          q1 is not None and q1["type"] == "LOCAL" and q1["depth"] == 0, bd[:300])
 else:
     check("список очередей: 403 с объяснением прав PCF",
           st == 403 and "PCF" in (json.loads(bd).get("cause") or ""), f"{st} {bd[:300]}")

@@ -56,6 +56,15 @@ if [ "$ready" != 1 ]; then
   exit 1
 fi
 
+# пользователю app в dev-образе не хватает прав на PCF — без них GET /queues проверялся бы только по ветке 403
+echo "== granting app the PCF permissions GET /queues needs"
+"$DOCKER" exec -i "$NAME-mq" bash -c 'runmqsc QM1' >/dev/null <<'MQSC'
+SET AUTHREC OBJTYPE(QMGR) PRINCIPAL('app') AUTHADD(DSP)
+SET AUTHREC PROFILE('SYSTEM.ADMIN.COMMAND.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(PUT,INQ,DSP)
+SET AUTHREC PROFILE('SYSTEM.DEFAULT.MODEL.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(GET,INQ,DSP)
+SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
+MQSC
+
 export MQWB_URL="http://localhost:$API_PORT" WIREMOCK_URL="http://localhost:$WM_PORT"
 status=0
 echo "== e2e/e2e.py";           python3 e2e/e2e.py || status=1

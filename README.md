@@ -121,7 +121,16 @@ Opens and closes a connection to the queue manager. `200` with `{"status","qmgr"
 
 The queues of the queue manager, by name: `type` (`LOCAL`, `ALIAS`, `REMOTE`, `MODEL`), `depth`, `maxDepth`, open counts and inhibit flags for local queues, `target` for aliases and remote queues. `name` is a queue name or a generic name with a trailing `*` (default `*`); `SYSTEM.*` queues are left out unless `includeSystem=true`.
 
-This uses the PCF command `MQCMD_INQUIRE_Q`, which needs more than queue access: put on `SYSTEM.ADMIN.COMMAND.QUEUE`, get and dsp on `SYSTEM.DEFAULT.MODEL.QUEUE`, dsp on the queues. Without them the answer is `403` with that explanation in `cause`; every other endpoint still works. If the command server does not answer, the answer is `502`.
+This uses the PCF command `MQCMD_INQUIRE_Q`, which needs more than queue access. Without these permissions the answer is `403` with an explanation in `cause`; every other endpoint still works. If the command server does not answer, the answer is `502`. The set below is checked against `icr.io/ibm-messaging/mq` (replace `app` and `DEV.**` with your user and queues):
+
+```
+SET AUTHREC OBJTYPE(QMGR) PRINCIPAL('app') AUTHADD(DSP)
+SET AUTHREC PROFILE('SYSTEM.ADMIN.COMMAND.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(PUT,INQ,DSP)
+SET AUTHREC PROFILE('SYSTEM.DEFAULT.MODEL.QUEUE') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(GET,INQ,DSP)
+SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
+```
+
+Queues the user may not display are silently left out by the queue manager. Note that MQ applies the most specific matching profile: a `DEV.**` record without `DSP` hides `DEV.QUEUE.1` even if `**` grants it.
 
 ### GET /queues/{queue}
 
