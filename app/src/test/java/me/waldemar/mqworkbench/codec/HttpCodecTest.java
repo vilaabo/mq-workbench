@@ -1,11 +1,10 @@
 package me.waldemar.mqworkbench.codec;
 
+import com.ibm.mq.MQMessage;
+import com.ibm.mq.constants.MQConstants;
 import me.waldemar.mqworkbench.mq.Messages;
 import me.waldemar.mqworkbench.mq.PutOptions;
 import me.waldemar.mqworkbench.mq.StoredMessage;
-
-import com.ibm.mq.MQMessage;
-import com.ibm.mq.constants.MQConstants;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;

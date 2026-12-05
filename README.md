@@ -236,6 +236,8 @@ Synchronous request-reply in one call — for integrations that read a request f
 1. The body and `X-MQ-*` headers (exactly as POST) are sent to `requestQueue`; `ReplyToQ` is set to `replyQueue` automatically and the message type defaults to `REQUEST`.
 2. The service waits up to `timeoutSeconds` (1..300, default 30) for a reply on `replyQueue` and returns it like the single-message GET, plus `X-MQ-Request-Message-Id`.
 
+The reply queue is opened before the request is put, so a typo in it fails the call without sending anything.
+
 `correlation=msgId` (default, the MQ standard) matches the reply by `CorrelId = request MsgId`. `correlation=corrId` (passthrough) matches by `CorrelId = request CorrelId`; it requires `X-MQ-Correlation-Id` and sends the request with `MQRO_PASS_CORREL_ID`, so integrations that honor MQMD Report flags reply as expected.
 
 On timeout the answer is `504` — and the request is already on the queue, so it can still be collected later: its MsgId is in `X-MQ-Request-Message-Id` and the awaited CorrelId is in `X-MQ-Correlation-Id`.
@@ -363,7 +365,7 @@ All errors are JSON: `{"error","details","mqCompletionCode","mqReasonCode","caus
 
 Unit tests need no queue manager and run with the build: `./gradlew test`. They cover configuration, access control, the `X-MQ-*` codec (header replay, strict charsets, header budget), PCF answer parsing, the HTTP layer as a whole — routes, the OpenAPI spec and Swagger UI — and how responders handle messages, against a fake WireMock: replies and correlation, silence, stub errors, retries, an unreachable stub, the journal and the responders file.
 
-Two end-to-end suites run against a real IBM MQ (and WireMock for responders) — 92 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, waiting for the next message, CorrelId filters, the queue list, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle, statistics, journal, idempotent PUT, and a message returned to the queue when its responder is stopped mid-processing.
+Two end-to-end suites run against a real IBM MQ (and WireMock for responders) — 97 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, waiting for the next message, CorrelId filters, the queue list, aliases, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle, statistics, journal, the stub contract, idempotent PUT, and a message returned to the queue when its responder is stopped mid-processing.
 
 ```bash
 # 1. IBM MQ Advanced for Developers (add --platform linux/amd64 on Apple Silicon)
@@ -440,8 +442,8 @@ app/src/main/java/me/waldemar/mqworkbench/
 app/src/test/java/me/waldemar/mqworkbench/   unit tests, same packages, no MQ needed
 e2e/
 ├── run.sh                   IBM MQ + WireMock in containers, then both suites
-├── e2e.py                   core API suite (65 checks)
-└── responder-e2e.py         responder suite (27 checks)
+├── e2e.py                   core API suite (68 checks)
+└── responder-e2e.py         responder suite (29 checks)
 ```
 
 ## License

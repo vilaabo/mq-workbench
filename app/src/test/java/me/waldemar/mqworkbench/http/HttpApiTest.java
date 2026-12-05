@@ -1,15 +1,14 @@
 package me.waldemar.mqworkbench.http;
 
-import me.waldemar.mqworkbench.config.AppConfig;
-import me.waldemar.mqworkbench.mq.MqConnectionFactory;
-import me.waldemar.mqworkbench.config.BuildInfo;
-import me.waldemar.mqworkbench.mq.MqService;
-import me.waldemar.mqworkbench.mq.QueueDirectory;
-import me.waldemar.mqworkbench.responder.ResponderManager;
-
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.Javalin;
+import me.waldemar.mqworkbench.config.AppConfig;
+import me.waldemar.mqworkbench.config.BuildInfo;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
+import me.waldemar.mqworkbench.mq.MqService;
+import me.waldemar.mqworkbench.mq.QueueDirectory;
+import me.waldemar.mqworkbench.responder.ResponderManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Nested;
@@ -163,6 +162,49 @@ class HttpApiTest {
         }
 
         @Test
+        void operationsAreDocumentedConsistently() throws Exception {
+            JsonNode spec = spec(app);
+            List<String> ids = new ArrayList<>();
+            spec.get("paths").forEach(p -> p.forEach(op -> ids.add(op.get("operationId").asText())));
+            assertEquals(16, ids.size(), "operations: " + ids);
+
+            // /rpc кладёт сообщение «в точности как POST» — значит, и принимает те же заголовки
+            List<String> putHeaders = headerParams(spec.at("/paths/~1queues~1{queue}~1messages/post"));
+            List<String> rpcHeaders = headerParams(spec.at("/paths/~1rpc/post"));
+            assertTrue(putHeaders.size() >= 13, "put headers documented: " + putHeaders);
+            assertTrue(rpcHeaders.containsAll(putHeaders), "rpc lacks " + putHeaders + " vs " + rpcHeaders);
+
+            // каждая операция, отдающая сообщение, описывает его заголовки
+            for (String pointer : List.of("/paths/~1queues~1{queue}~1messages~1{messageId}/get",
+                    "/paths/~1queues~1{queue}~1messages~1{messageId}/delete", "/paths/~1rpc/post")) {
+                JsonNode headers = spec.at(pointer + "/responses/200/headers");
+                assertTrue(headers.has("X-MQ-Properties") && headers.has("X-MQ-Correlation-Id"), pointer);
+            }
+
+            // любая операция с MQ может получить 403/500/502 — и об этом сказано
+            spec.get("paths").forEach(p -> p.forEach(op -> {
+                String tag = op.at("/tags/0").asText();
+                if (tag.equals("queues") || tag.equals("service")) {
+                    for (String code : List.of("403", "500", "502")) {
+                        assertTrue(op.at("/responses").has(code), op.get("operationId") + " lacks " + code);
+                    }
+                }
+                assertTrue(!op.path("description").asText().isBlank(), op.get("operationId") + " has no description");
+            }));
+
+            assertTrue(spec.at("/paths/~1responders/post/deprecated").asBoolean(), "POST /responders is deprecated");
+            assertTrue(spec.at("/components/schemas/Queue").isObject(), "one Queue schema for list and single");
+        }
+
+        private static List<String> headerParams(JsonNode operation) {
+            List<String> names = new ArrayList<>();
+            operation.path("parameters").forEach(p -> {
+                if (p.path("in").asText().equals("header")) names.add(p.get("name").asText());
+            });
+            return names;
+        }
+
+        @Test
         void tagsFollowTheTwoUseCases() throws Exception {
             JsonNode spec = spec(app);
             List<String> tags = new ArrayList<>();
@@ -249,8 +291,8 @@ class HttpApiTest {
         }
 
         @Test
-        void nextIsItsOwnRouteNotAMessageId() throws Exception {
-            // «next» не hex: маршрут {messageId} ответил бы 400, а свой маршрут идёт в MQ (здесь недоступен — 502)
+        void nextIsASpecialMessageId() throws Exception {
+            // «next» не hex, но это не ошибка разбора MsgId (400): запрос идёт в MQ (здесь недоступен — 502)
             assertEquals(502, send(app, "GET", "/queues/DEV.QUEUE.1/messages/next", null).statusCode());
             assertEquals(502, send(app, "DELETE", "/queues/DEV.QUEUE.1/messages/next?waitSeconds=1", null)
                     .statusCode());

@@ -1,12 +1,5 @@
 package me.waldemar.mqworkbench.responder;
 
-import me.waldemar.mqworkbench.codec.HttpCodec;
-import me.waldemar.mqworkbench.mq.Messages;
-import me.waldemar.mqworkbench.mq.MqConnectionFactory;
-import me.waldemar.mqworkbench.mq.PutOptions;
-import me.waldemar.mqworkbench.mq.StoredMessage;
-
-import com.fasterxml.jackson.databind.JsonNode;
 import com.ibm.mq.MQException;
 import com.ibm.mq.MQGetMessageOptions;
 import com.ibm.mq.MQMessage;
@@ -14,10 +7,15 @@ import com.ibm.mq.MQPutMessageOptions;
 import com.ibm.mq.MQQueue;
 import com.ibm.mq.MQQueueManager;
 import com.ibm.mq.constants.MQConstants;
+import me.waldemar.mqworkbench.codec.HttpCodec;
+import me.waldemar.mqworkbench.mq.Messages;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
+import me.waldemar.mqworkbench.mq.PutOptions;
+import me.waldemar.mqworkbench.mq.StoredMessage;
+import me.waldemar.mqworkbench.responder.JournalEntry.DeliveryOutcome;
 import me.waldemar.mqworkbench.responder.JournalEntry.JournalReply;
 import me.waldemar.mqworkbench.responder.JournalEntry.JournalRequest;
 import me.waldemar.mqworkbench.responder.JournalEntry.JournalStubCall;
-import me.waldemar.mqworkbench.responder.JournalEntry.Outcome;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,7 +32,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -269,7 +266,7 @@ public class Responder implements Runnable {
         } catch (IOException e) {
             errors.incrementAndGet();
             lastError = "Unreadable message msgId=" + Messages.hex(raw.messageId) + ": " + e;
-            record(Outcome.GAVE_UP, 1, null, null, null, null, lastError);
+            record(DeliveryOutcome.GAVE_UP, 1, null, null, null, null, lastError);
             return Disposition.COMMIT;
         }
         String id = Messages.hex(request.messageId());
@@ -281,7 +278,7 @@ public class Responder implements Runnable {
 
         if (stopRequested) {
             failedAttempts.put(id, failures);
-            record(Outcome.RETURNED_TO_QUEUE, d, null, null, "Responder is stopping");
+            record(DeliveryOutcome.RETURNED_TO_QUEUE, d, null, null, "Responder is stopping");
             return Disposition.BACKOUT;
         }
 
@@ -292,7 +289,7 @@ public class Responder implements Runnable {
             resp = callWiremock(url, request, d.operation);
         } catch (InterruptedException e) {
             failedAttempts.put(id, failures);
-            record(Outcome.RETURNED_TO_QUEUE, d, stubCall(url, null, started, null), null,
+            record(DeliveryOutcome.RETURNED_TO_QUEUE, d, stubCall(url, null, started, null), null,
                     "Responder is stopping");
             return Disposition.BACKOUT;
         } catch (ConnectException | HttpConnectTimeoutException e) {
@@ -301,7 +298,7 @@ public class Responder implements Runnable {
             setState(State.STUB_UNAVAILABLE);
             retried.incrementAndGet();
             lastError = "WireMock unreachable at " + url + ": " + e;
-            record(Outcome.STUB_UNAVAILABLE, d, stubCall(url, null, started, null), null, lastError);
+            record(DeliveryOutcome.STUB_UNAVAILABLE, d, stubCall(url, null, started, null), null, lastError);
             log.warn("[{}] {}; message stays in the queue", cfg.name(), lastError);
             return Disposition.BACKOUT;
         } catch (IOException | RuntimeException e) {
@@ -313,12 +310,12 @@ public class Responder implements Runnable {
         if (resp.statusCode() == 204) {
             failedAttempts.remove(id);
             silenced.incrementAndGet();
-            record(Outcome.SILENCED, d, call, null, null);
+            record(DeliveryOutcome.SILENCED, d, call, null, null);
             log.info("[{}] operation={}: stub answered 204, staying silent", cfg.name(), d.operation);
             return Disposition.COMMIT;
         }
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            return dropped(Outcome.STUB_ERROR, d, call, "WireMock returned HTTP " + resp.statusCode()
+            return dropped(DeliveryOutcome.STUB_ERROR, d, call, "WireMock returned HTTP " + resp.statusCode()
                     + " for operation=" + d.operation + snippet(call.bodyPreview()));
         }
 
@@ -333,7 +330,7 @@ public class Responder implements Runnable {
             replyQueue = cfg.replyQueue();
         }
         if (replyQueue == null || replyQueue.isBlank()) {
-            return dropped(Outcome.NO_REPLY_QUEUE, d, call,
+            return dropped(DeliveryOutcome.NO_REPLY_QUEUE, d, call,
                     "Nowhere to reply: the request has no MQMD ReplyToQ and the responder has no replyQueue");
         }
 
@@ -341,7 +338,7 @@ public class Responder implements Runnable {
         try {
             reply = buildReply(request, resp);
         } catch (IOException | RuntimeException e) {
-            return dropped(Outcome.STUB_ERROR, d, call, "Unusable stub response for operation=" + d.operation
+            return dropped(DeliveryOutcome.STUB_ERROR, d, call, "Unusable stub response for operation=" + d.operation
                     + ": " + e.getMessage());
         }
 
@@ -350,7 +347,7 @@ public class Responder implements Runnable {
         } catch (MQException e) {
             if (CONNECTION_FAILURES.contains(e.reasonCode)) {
                 failedAttempts.put(id, failures);
-                record(Outcome.RETURNED_TO_QUEUE, d, call, null,
+                record(DeliveryOutcome.RETURNED_TO_QUEUE, d, call, null,
                         "MQ connection lost while replying: " + describe(e));
                 throw e;
             }
@@ -358,7 +355,7 @@ public class Responder implements Runnable {
         }
         failedAttempts.remove(id);
         replied.incrementAndGet();
-        record(Outcome.REPLIED, d, call, new JournalReply(replyQueue, emptyToNull(replyQueueManager),
+        record(DeliveryOutcome.REPLIED, d, call, new JournalReply(replyQueue, emptyToNull(replyQueueManager),
                 Messages.hex(reply.messageId), Messages.hex(reply.correlationId)), null);
         log.info("[{}] operation={}: replied {} -> {} (corrId={})", cfg.name(), d.operation,
                 cfg.requestQueue(), replyQueue, Messages.hex(reply.correlationId));
@@ -372,19 +369,19 @@ public class Responder implements Runnable {
     private Disposition transientFailure(Delivery d, JournalStubCall call, String error) {
         if (d.attempt >= MAX_ATTEMPTS) {
             failedAttempts.remove(d.messageId);
-            return dropped(Outcome.GAVE_UP, d, call, error + " — dropped after " + d.attempt + " attempts");
+            return dropped(DeliveryOutcome.GAVE_UP, d, call, error + " — dropped after " + d.attempt + " attempts");
         }
         failedAttempts.put(d.messageId, d.attempt);
         retried.incrementAndGet();
         lastError = error;
-        record(Outcome.RETRYING, d, call, null, error);
+        record(DeliveryOutcome.RETRYING, d, call, null, error);
         log.warn("[{}] attempt {} of {} failed, message returned to the queue: {}",
                 cfg.name(), d.attempt, MAX_ATTEMPTS, error);
         return Disposition.BACKOUT;
     }
 
     /** Окончательный исход без ответа: сообщение забирается из очереди. */
-    private Disposition dropped(Outcome outcome, Delivery d, JournalStubCall call, String error) {
+    private Disposition dropped(DeliveryOutcome outcome, Delivery d, JournalStubCall call, String error) {
         failedAttempts.remove(d.messageId);
         errors.incrementAndGet();
         lastError = error;
@@ -393,11 +390,11 @@ public class Responder implements Runnable {
         return Disposition.COMMIT;
     }
 
-    private void record(Outcome outcome, Delivery d, JournalStubCall call, JournalReply reply, String error) {
+    private void record(DeliveryOutcome outcome, Delivery d, JournalStubCall call, JournalReply reply, String error) {
         record(outcome, d.attempt, d.operation, d.request, call, reply, error);
     }
 
-    private void record(Outcome outcome, int attempt, String operation, JournalRequest request,
+    private void record(DeliveryOutcome outcome, int attempt, String operation, JournalRequest request,
                         JournalStubCall call, JournalReply reply, String error) {
         JournalEntry entry = new JournalEntry(Instant.now().toString(), outcome, attempt, operation,
                 request, call, reply, error);

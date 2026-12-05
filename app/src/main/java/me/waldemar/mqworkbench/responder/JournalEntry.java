@@ -16,7 +16,7 @@ public record JournalEntry(
                 + "STUB_UNAVAILABLE — WireMock unreachable, message returned to the queue until it is back; "
                 + "GAVE_UP — dropped after the last allowed attempt; "
                 + "RETURNED_TO_QUEUE — the responder stopped or lost its MQ connection mid-processing")
-        Outcome outcome,
+        DeliveryOutcome outcome,
 
         @OpenApiDescription("Attempt number for this message (1 = first delivery)")
         int attempt,
@@ -36,7 +36,7 @@ public record JournalEntry(
         String error
 ) {
 
-    public enum Outcome {
+    public enum DeliveryOutcome {
         REPLIED, SILENCED, STUB_ERROR, NO_REPLY_QUEUE, RETRYING, STUB_UNAVAILABLE, GAVE_UP, RETURNED_TO_QUEUE
     }
 

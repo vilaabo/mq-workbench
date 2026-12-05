@@ -1,9 +1,8 @@
 package me.waldemar.mqworkbench.http;
 
+import io.javalin.http.Context;
 import me.waldemar.mqworkbench.codec.BadInput;
 import me.waldemar.mqworkbench.codec.HttpCodec;
-
-import io.javalin.http.Context;
 
 import java.util.Locale;
 

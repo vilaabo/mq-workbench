@@ -10,10 +10,8 @@ import io.javalin.openapi.OpenApiRequired;
  * Null-поля заменяются дефолтами в {@link #normalized()}.
  */
 public record ResponderConfig(
-        @OpenApiRequired
-        @OpenApiDescription("Unique responder name; also its identifier in the /responders URL. "
-                + "Latin letters, digits, '.', '_' and '-', up to 64 characters. Optional in PUT, "
-                + "where the name comes from the URL")
+        @OpenApiDescription("Unique responder name: latin letters, digits, '.', '_' and '-', up to 64 characters. "
+                + "PUT takes it from the URL (if given here, it must match); the deprecated POST requires it")
         @OpenApiExample("orders-stub")
         String name,
 

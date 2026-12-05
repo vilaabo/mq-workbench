@@ -1,18 +1,17 @@
 package me.waldemar.mqworkbench.responder;
 
-import me.waldemar.mqworkbench.config.AppConfig;
-import me.waldemar.mqworkbench.mq.Messages;
-import me.waldemar.mqworkbench.mq.MqConnectionFactory;
-import me.waldemar.mqworkbench.mq.PutOptions;
-import me.waldemar.mqworkbench.mq.StoredMessage;
-
 import com.ibm.mq.MQException;
 import com.ibm.mq.MQMessage;
 import com.ibm.mq.constants.MQConstants;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
-import me.waldemar.mqworkbench.responder.JournalEntry.Outcome;
+import me.waldemar.mqworkbench.config.AppConfig;
+import me.waldemar.mqworkbench.mq.Messages;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
+import me.waldemar.mqworkbench.mq.PutOptions;
+import me.waldemar.mqworkbench.mq.StoredMessage;
+import me.waldemar.mqworkbench.responder.JournalEntry.DeliveryOutcome;
 import me.waldemar.mqworkbench.responder.Responder.Disposition;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -154,11 +153,50 @@ class ResponderProcessTest {
         assertEquals(1, s.replied());
         assertEquals(0, s.errors());
         JournalEntry e = r.journal(10).get(0);
-        assertEquals(Outcome.REPLIED, e.outcome());
+        assertEquals(DeliveryOutcome.REPLIED, e.outcome());
         assertEquals(200, e.stub().status());
         assertEquals("CLIENT.REPLY.Q", e.reply().queue());
         assertEquals("CreateOrder", e.operation());
         assertEquals("{\"orderId\":42}", e.request().bodyPreview());
+    }
+
+    @Test
+    void stubSeesTheMessageLikeGetAndAnswersLikePost() throws Exception {
+        stub = respond(200, "<ok/>", "Content-Type", "application/xml",
+                "X-MQ-Usr-status", "accepted",
+                "X-MQ-Priority", "3",
+                "X-MQ-Character-Set", "1251",
+                "X-MQ-Correlation-Id", "DEADBEEF");
+        Responder r = responder();
+        assertEquals(DeliveryOutcome.REPLIED, r.process(request(), capture()) == Disposition.COMMIT
+                ? r.journal(1).get(0).outcome() : null);
+
+        // запрос: те же заголовки, что у GET сообщения, плюс операция и очередь
+        Headers h = headers.get(0);
+        assertEquals("CreateOrder", h.getFirst("X-MQ-Usr-operation"));
+        assertEquals("MQHRF2", h.getFirst("X-MQ-Mqmd-Format"));
+        assertEquals("CreateOrder", h.getFirst("X-MQ-Operation"));
+        assertTrue(h.getFirst("Content-Type").startsWith("application/json"), h.getFirst("Content-Type"));
+
+        // ответ: заголовки стаба по правилам POST — свойства, приоритет, CCSID, а CorrelId перекрывает режим
+        StoredMessage reply = parsed((MQMessage) sent.get(0)[0]);
+        assertEquals("accepted", reply.properties().get("status"));
+        assertEquals(3, reply.priority());
+        assertEquals(1251, reply.bodyCharacterSet());
+        assertEquals("<ok/>", new String(reply.body(), "windows-1251"));
+        assertArrayEquals(Messages.padId(Messages.fromHex("DEADBEEF")), reply.correlationId());
+        assertEquals(MQConstants.MQMT_REPLY, reply.messageType(), "REPLY unless the stub says otherwise");
+    }
+
+    @Test
+    void invalidStubHeadersAreAStubError() throws Exception {
+        stub = respond(200, "x", "X-MQ-Priority", "high");
+        Responder r = responder();
+        assertEquals(Disposition.COMMIT, r.process(request(), capture()));
+        assertTrue(sent.isEmpty());
+        JournalEntry e = r.journal(1).get(0);
+        assertEquals(DeliveryOutcome.STUB_ERROR, e.outcome());
+        assertTrue(e.error().contains("X-MQ-Priority"), e.error());
     }
 
     @Test
@@ -177,7 +215,7 @@ class ResponderProcessTest {
         assertEquals(Disposition.COMMIT, r.process(request(), capture()));
         assertTrue(sent.isEmpty());
         assertEquals(1, r.status().silenced());
-        assertEquals(Outcome.SILENCED, r.journal(1).get(0).outcome());
+        assertEquals(DeliveryOutcome.SILENCED, r.journal(1).get(0).outcome());
     }
 
     @Test
@@ -192,7 +230,7 @@ class ResponderProcessTest {
         assertTrue(r.status().lastError().contains("404"), r.status().lastError());
         assertTrue(r.status().lastError().contains("Request was not matched"), r.status().lastError());
         JournalEntry e = r.journal(1).get(0);
-        assertEquals(Outcome.STUB_ERROR, e.outcome());
+        assertEquals(DeliveryOutcome.STUB_ERROR, e.outcome());
         assertTrue(e.stub().bodyPreview().contains("Closest stub: /mq/CreateOrdr"), e.stub().bodyPreview());
     }
 
@@ -202,7 +240,7 @@ class ResponderProcessTest {
         Responder r = responder(wiremockUrl(), null, 2);
         assertEquals(Disposition.COMMIT, r.process(request("x", Map.of(), null, 0), capture()));
         assertTrue(sent.isEmpty());
-        assertEquals(Outcome.NO_REPLY_QUEUE, r.journal(1).get(0).outcome());
+        assertEquals(DeliveryOutcome.NO_REPLY_QUEUE, r.journal(1).get(0).outcome());
         assertEquals(1, r.status().errors());
     }
 
@@ -221,7 +259,7 @@ class ResponderProcessTest {
         assertEquals(1, s.received(), "redeliveries of one message count once");
         assertEquals(Responder.MAX_ATTEMPTS + 2, s.retried());
         assertEquals(0, s.errors());
-        assertEquals(Outcome.STUB_UNAVAILABLE, r.journal(1).get(0).outcome());
+        assertEquals(DeliveryOutcome.STUB_UNAVAILABLE, r.journal(1).get(0).outcome());
     }
 
     @Test
@@ -241,9 +279,9 @@ class ResponderProcessTest {
 
         assertEquals(List.of(Disposition.BACKOUT, Disposition.BACKOUT, Disposition.COMMIT), dispositions);
         List<JournalEntry> journal = r.journal(10);
-        assertEquals(Outcome.GAVE_UP, journal.get(0).outcome());
+        assertEquals(DeliveryOutcome.GAVE_UP, journal.get(0).outcome());
         assertEquals(3, journal.get(0).attempt());
-        assertEquals(Outcome.RETRYING, journal.get(1).outcome());
+        assertEquals(DeliveryOutcome.RETRYING, journal.get(1).outcome());
         assertEquals(1, journal.get(2).attempt());
         ResponderStatus s = r.status();
         assertEquals(1, s.received());
@@ -261,7 +299,7 @@ class ResponderProcessTest {
         };
         assertEquals(Disposition.BACKOUT, r.process(request(), failing));
         JournalEntry e = r.journal(1).get(0);
-        assertEquals(Outcome.RETRYING, e.outcome());
+        assertEquals(DeliveryOutcome.RETRYING, e.outcome());
         assertTrue(e.error().contains("MQRC_Q_FULL"), e.error());
     }
 
@@ -273,7 +311,7 @@ class ResponderProcessTest {
             throw new MQException(MQConstants.MQCC_FAILED, MQConstants.MQRC_CONNECTION_BROKEN, this);
         };
         assertThrows(MQException.class, () -> r.process(request(), broken));
-        assertEquals(Outcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
+        assertEquals(DeliveryOutcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
         assertEquals(0, r.status().errors());
     }
 
@@ -286,7 +324,7 @@ class ResponderProcessTest {
         assertEquals("/mq/%D0%A1%D0%BE%D0%B7%D0%B4%D0%B0%D1%82%D1%8C%20%D0%B7%D0%B0%D0%BA%D0%B0%D0%B7",
                 paths.get(0));
         assertTrue(headers.get(0).getFirst("X-MQ-Encoded-Headers").contains("X-MQ-Operation"));
-        assertEquals(Outcome.REPLIED, r.journal(1).get(0).outcome());
+        assertEquals(DeliveryOutcome.REPLIED, r.journal(1).get(0).outcome());
     }
 
     @Test
@@ -296,7 +334,7 @@ class ResponderProcessTest {
         r.stop();
         assertEquals(Disposition.BACKOUT, r.process(request(), capture()));
         assertTrue(paths.isEmpty());
-        assertEquals(Outcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
+        assertEquals(DeliveryOutcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
     }
 
     @Test
@@ -326,7 +364,7 @@ class ResponderProcessTest {
 
         assertTrue((System.nanoTime() - started) / 1_000_000 < 2_000, "does not wait for the slow stub");
         assertEquals(Disposition.BACKOUT, result[0]);
-        assertEquals(Outcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
+        assertEquals(DeliveryOutcome.RETURNED_TO_QUEUE, r.journal(1).get(0).outcome());
         assertTrue(sent.isEmpty());
     }
 

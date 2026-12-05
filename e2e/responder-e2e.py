@@ -51,7 +51,8 @@ stub_ok = {
         "jsonBody": {"result": "approved", "orderId": 42},
         "headers": {
             "Content-Type": "application/json",
-            "X-MQ-Properties": '{"operation": "CreateOrderResponse"}'
+            "X-MQ-Properties": '{"operation": "CreateOrderResponse"}',
+            "X-MQ-Priority": "7"
         },
     },
 }
@@ -102,6 +103,24 @@ check("rpc через респондер: MsgType REPLY", hget(hd, "X-MQ-Message
 props = hget(hd, "X-MQ-Properties")
 check("rpc через респондер: props из заголовка стаба",
       props is not None and json.loads(props).get("operation") == "CreateOrderResponse", props)
+check("rpc через респондер: стаб задаёт MQMD как в POST", hget(hd, "X-MQ-Priority") == "7",
+      hget(hd, "X-MQ-Priority"))
+
+# 3b. Стаб получил сообщение в том же виде, что отдаёт GET: заголовки X-MQ-* по журналу самого WireMock
+st, _, bd = call(WM, "GET", "/__admin/requests")
+seen = [r["request"] for r in json.loads(bd).get("requests", []) if r["request"]["url"].startswith("/mq/CreateOrder")]
+
+
+def first(v):  # WireMock пишет значение строкой, списком или {"values": [...]}, смотря по версии
+    if isinstance(v, dict):
+        v = v.get("values") or [""]
+    return v[0] if isinstance(v, list) else v
+
+
+got = {k.lower(): first(v) for k, v in (seen[0]["headers"] if seen else {}).items()}
+check("стаб получил X-MQ-Usr-operation, X-MQ-Queue и X-MQ-Message-Type",
+      got.get("x-mq-usr-operation") == "CreateOrder" and got.get("x-mq-queue") == "DEV.QUEUE.2"
+      and got.get("x-mq-message-type") == "REQUEST", json.dumps(got)[:300])
 
 # 4. corrId passthrough: rpc ставит MQRO_PASS_CORREL_ID, auto-режим респондера должен его уважить
 corr = "BEEF".ljust(48, "0")

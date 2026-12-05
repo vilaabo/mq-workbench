@@ -323,7 +323,7 @@ check("purge 5 (после пагинации)", json.loads(bd)["purged"] == 5, 
 # 23. Список очередей (PCF). У пользователя может не быть прав на PCF — тогда 403 с объяснением
 st, hd, bd = call("GET", "/queues?name=DEV.*")
 if st == 200:
-    q1 = next((q for q in json.loads(bd)["queues"] if q["name"] == "DEV.QUEUE.1"), None)
+    q1 = next((q for q in json.loads(bd)["queues"] if q["queue"] == "DEV.QUEUE.1"), None)
     check("список очередей: DEV.QUEUE.1 — LOCAL с глубиной",
           q1 is not None and q1["type"] == "LOCAL" and q1["depth"] == 0, bd[:300])
 else:
@@ -381,6 +381,21 @@ check("browse: bodyLength полный при усечённом чтении", 
 st, hd, bd = call("GET", f"/queues/DEV.QUEUE.1/messages/{m['messageId']}")
 check("полное тело — через чтение одного сообщения", st == 200 and bd == big, f"{st} len={len(bd)}")
 call("DELETE", "/queues/DEV.QUEUE.1/messages")
+
+# 29. Алиас (DEV.ALIAS -> DEV.QUEUE.1; e2e/run.sh его создаёт): атрибуты, put, browse и purge через алиас
+st, hd, bd = call("GET", "/queues/DEV.ALIAS")
+if st == 404:
+    print("SKIP алиас: на этом менеджере нет DEV.ALIAS (DEFINE QALIAS(DEV.ALIAS) TARGET(DEV.QUEUE.1))")
+else:
+    a = json.loads(bd)
+    check("GET алиаса: тип и цель", st == 200 and a["type"] == "ALIAS" and a["target"] == "DEV.QUEUE.1", bd[:200])
+    call("POST", "/queues/DEV.ALIAS/messages", b"via-alias", {"Content-Type": "text/plain"})
+    br = json.loads(call("GET", "/queues/DEV.ALIAS/messages")[2])
+    check("browse через алиас", br["returned"] == 1 and br["depth"] is None, json.dumps(br)[:200])
+    st, hd, bd = call("DELETE", "/queues/DEV.ALIAS/messages")
+    pr = json.loads(bd)
+    check("purge через алиас", st == 200 and pr["purged"] == 1
+          and json.loads(call("GET", "/queues/DEV.QUEUE.1")[2])["depth"] == 0, bd[:200])
 
 print(f"\n=== {len(PASS)} passed, {len(FAIL)} failed ===")
 if FAIL:

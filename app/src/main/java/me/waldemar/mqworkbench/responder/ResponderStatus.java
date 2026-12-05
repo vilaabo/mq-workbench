@@ -1,8 +1,7 @@
 package me.waldemar.mqworkbench.responder;
 
-import me.waldemar.mqworkbench.mq.Messages;
-
 import io.javalin.openapi.OpenApiDescription;
+import me.waldemar.mqworkbench.mq.Messages;
 
 /**
  * Конфигурация респондера плюс живая статистика: то, что отдают эндпоинты /responders.

@@ -1,10 +1,9 @@
 package me.waldemar.mqworkbench.mq;
 
-import me.waldemar.mqworkbench.config.AppConfig;
-
 import com.ibm.mq.MQException;
 import com.ibm.mq.MQQueueManager;
 import com.ibm.mq.constants.MQConstants;
+import me.waldemar.mqworkbench.config.AppConfig;
 
 import java.io.IOException;
 import java.util.Hashtable;

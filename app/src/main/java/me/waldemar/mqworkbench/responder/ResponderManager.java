@@ -1,10 +1,9 @@
 package me.waldemar.mqworkbench.responder;
 
-import me.waldemar.mqworkbench.mq.MqConnectionFactory;
-
 import com.ibm.mq.MQException;
 import com.ibm.mq.MQQueue;
 import com.ibm.mq.constants.MQConstants;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

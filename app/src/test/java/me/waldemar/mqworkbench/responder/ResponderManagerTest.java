@@ -1,12 +1,11 @@
 package me.waldemar.mqworkbench.responder;
 
-import me.waldemar.mqworkbench.config.AppConfig;
-import me.waldemar.mqworkbench.mq.MqConnectionFactory;
-
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ibm.mq.MQException;
 import com.ibm.mq.constants.MQConstants;
+import me.waldemar.mqworkbench.config.AppConfig;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
