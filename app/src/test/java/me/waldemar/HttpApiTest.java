@@ -235,6 +235,33 @@ class HttpApiTest {
         }
 
         @Test
+        void nextIsItsOwnRouteNotAMessageId() throws Exception {
+            // «next» не hex: маршрут {messageId} ответил бы 400, а свой маршрут идёт в MQ (здесь недоступен — 502)
+            assertEquals(502, send(app, "GET", "/queues/DEV.QUEUE.1/messages/next", null).statusCode());
+            assertEquals(502, send(app, "DELETE", "/queues/DEV.QUEUE.1/messages/next?waitSeconds=1", null)
+                    .statusCode());
+            assertEquals(400, send(app, "GET", "/queues/DEV.QUEUE.1/messages/nope", null).statusCode());
+        }
+
+        @Test
+        void invalidParametersAreRejectedBeforeTouchingMq() throws Exception {
+            assertEquals(400, send(app, "GET", "/queues/Q/messages/next?waitSeconds=301", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues/Q/messages/next?correlationId=XYZ", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues/Q/messages/next?raw=maybe&waitSeconds=300", null)
+                    .statusCode(), "a bad raw must not cost a 300 s wait");
+            assertEquals(400, send(app, "GET", "/queues/Q/messages?correlationId=zz", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues?name=BAD*NAME", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues?name=" + "Q".repeat(49), null).statusCode());
+            assertEquals(502, send(app, "GET", "/queues?name=DEV.*", null).statusCode(), "valid pattern goes to MQ");
+            assertEquals(400, send(app, "POST", "/queues/Q/messages", "Привет",
+                    "Content-Type", "text/plain; charset=utf-8", "X-MQ-Character-Set", "819").statusCode());
+            HttpResponse<String> bad = send(app, "POST", "/queues/Q/messages", "x",
+                    "Content-Type", "text/plain", "X-MQ-Character-Set", "999999");
+            assertEquals(400, bad.statusCode());
+            assertTrue(JSON.readTree(bad.body()).get("details").asText().contains("999999"), bad.body());
+        }
+
+        @Test
         void crossSiteReadsAreNotBlocked() throws Exception {
             assertEquals(200, send(app, "GET", "/responders", null,
                     "Origin", "https://wiki.example", "Sec-Fetch-Site", "cross-site").statusCode());

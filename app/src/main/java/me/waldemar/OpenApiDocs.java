@@ -28,8 +28,8 @@ final class OpenApiDocs {
 
     /** Порядок разделов в Swagger UI: два сценария работы, потом служебное. */
     private static final String[][] TAGS = {
-            {"queues", "Manual work with queues: inspect a queue, browse it, put a message, read or consume "
-                    + "one message, purge, and synchronous request-reply (`/rpc`).\n\n"
+            {"queues", "Manual work with queues: list them, browse one, put a message, read or consume a message "
+                    + "by MsgId or wait for the next one, purge, and synchronous request-reply (`/rpc`).\n\n"
                     + "Message body = HTTP body; MQMD fields and RFH2 properties travel as `X-MQ-*` headers."},
             {"responders", "Listeners that stand in for MQ integrations: each message from `requestQueue` is "
                     + "POSTed to WireMock, and the stub's response becomes the correlated reply. "

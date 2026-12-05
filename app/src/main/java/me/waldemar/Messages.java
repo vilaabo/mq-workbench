@@ -77,8 +77,12 @@ public final class Messages {
             properties.clear();
         }
 
+        // заголовки уже прочитаны: всё, что до текущей позиции, — RFH2/DLH
+        int headerBytes = msg.getMessageLength() - msg.getDataLength();
         byte[] body = new byte[msg.getDataLength()];
         msg.readFully(body);
+        // при усечённом get в буфере только начало; полная длина тела = длина сообщения в очереди минус заголовки
+        int bodyLength = Math.max(body.length, msg.getTotalMessageLength() - headerBytes);
 
         return new StoredMessage(
                 msg.messageId,
@@ -97,7 +101,7 @@ public final class Messages {
                 msg.replyToQueueManagerName.trim(),
                 msg.userId.trim(),
                 msg.putApplicationName.trim(),
-                body.length,
+                bodyLength,
                 bodyTruncated,
                 properties,
                 body);
@@ -185,6 +189,17 @@ public final class Messages {
      * сообщения от little-endian продюсеров (Windows/.NET) декодируются как UTF-16LE.
      */
     public static Charset charsetFor(int ccsid, int encoding) {
+        Charset cs = charsetOrNull(ccsid, encoding);
+        if (cs != null) return cs;
+        log.warn("Unknown CCSID {}, decoding as UTF-8", ccsid);
+        return StandardCharsets.UTF_8;
+    }
+
+    /**
+     * Строгий вариант для записи: null, если JVM не знает такой CCSID. Чтение может позволить себе
+     * догадку (UTF-8), запись — нет: в MQMD остался бы заявленный CCSID при байтах в другой кодировке.
+     */
+    public static Charset charsetOrNull(int ccsid, int encoding) {
         switch (ccsid) {
             case 0, 1208 -> { return StandardCharsets.UTF_8; }
             case 1200, 13488, 17584 -> {
@@ -201,10 +216,8 @@ public final class Messages {
                 try {
                     return Charset.forName("Cp" + ccsid);
                 } catch (Exception ignored) {
-                    // сработает фолбэк ниже
+                    return null;
                 }
-                log.warn("Неизвестный CCSID {}, декодирую как UTF-8", ccsid);
-                return StandardCharsets.UTF_8;
             }
         }
     }

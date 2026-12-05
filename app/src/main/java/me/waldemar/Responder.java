@@ -1,9 +1,6 @@
 package me.waldemar;
 
-import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.ibm.mq.MQException;
 import com.ibm.mq.MQGetMessageOptions;
 import com.ibm.mq.MQMessage;
@@ -58,9 +55,6 @@ import java.util.concurrent.atomic.AtomicLong;
 public class Responder implements Runnable {
 
     private static final Logger log = LoggerFactory.getLogger(Responder.class);
-
-    private static final ObjectMapper HEADER_JSON =
-            JsonMapper.builder().enable(JsonWriteFeature.ESCAPE_NON_ASCII).build();
 
     private static final int WAIT_INTERVAL_MS = 5_000;
     private static final long MIN_BACKOFF_MS = 1_000;
@@ -122,7 +116,9 @@ public class Responder implements Runnable {
         this.http = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(cfg.wiremockTimeoutSeconds()))
                 .build();
-        this.thread = Thread.ofVirtual().name("responder-" + cfg.name()).unstarted(this);
+        // платформенный поток, а не виртуальный: клиент MQ ждёт внутри synchronized, а на JDK 21 это
+        // закрепило бы виртуальный поток за carrier-ом. Респондеров единицы — поток на каждого не стоит ничего
+        this.thread = Thread.ofPlatform().name("responder-" + cfg.name()).daemon(true).unstarted(this);
     }
 
     ResponderConfig config() {
@@ -422,7 +418,7 @@ public class Responder implements Runnable {
         String text = Messages.tryDecodeText(request.body(), request.bodyCharacterSet(), request.bodyEncoding());
         byte[] body = text != null ? text.getBytes(StandardCharsets.UTF_8) : request.body();
         String contentType = text != null
-                ? sniffTextContentType(text) + "; charset=utf-8"
+                ? HeaderCodec.sniffContentType(text) + "; charset=utf-8"
                 : "application/octet-stream";
 
         HttpRequest.Builder rb = HttpRequest.newBuilder()
@@ -444,7 +440,7 @@ public class Responder implements Runnable {
         header(rb, encoded, "X-MQ-Put-Appl-Name", request.putApplicationName());
         header(rb, encoded, "X-MQ-User-Id", request.userId());
         if (!request.properties().isEmpty()) {
-            header(rb, encoded, "X-MQ-Properties", HEADER_JSON.writeValueAsString(request.properties()));
+            header(rb, encoded, "X-MQ-Properties", HeaderCodec.HEADER_JSON.writeValueAsString(request.properties()));
         }
         if (!encoded.isEmpty()) rb.header("X-MQ-Encoded-Headers", String.join(",", encoded));
         return http.send(rb.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
@@ -457,26 +453,12 @@ public class Responder implements Runnable {
      */
     private static void header(HttpRequest.Builder rb, List<String> encoded, String name, String value) {
         if (value == null || value.isEmpty()) return;
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < 0x20 || c > 0x7E) {
-                rb.header(name, URLEncoder.encode(value, StandardCharsets.UTF_8));
-                encoded.add(name);
-                return;
-            }
+        if (HeaderCodec.isPrintableAscii(value)) {
+            rb.header(name, value);
+        } else {
+            rb.header(name, URLEncoder.encode(value, StandardCharsets.UTF_8));
+            encoded.add(name);
         }
-        rb.header(name, value);
-    }
-
-    private static String sniffTextContentType(String text) {
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (Character.isWhitespace(c)) continue;
-            if (c == '{' || c == '[') return "application/json";
-            if (c == '<') return "application/xml";
-            break;
-        }
-        return "text/plain";
     }
 
     /**
@@ -487,7 +469,7 @@ public class Responder implements Runnable {
         Map<String, String> usr = new LinkedHashMap<>();
         String propsJson = resp.headers().firstValue("X-MQ-Properties").orElse(null);
         if (propsJson != null && !propsJson.isBlank()) {
-            JsonNode node = HEADER_JSON.readTree(propsJson);
+            JsonNode node = HeaderCodec.HEADER_JSON.readTree(propsJson);
             if (node.isObject()) {
                 node.fields().forEachRemaining(f -> usr.put(f.getKey(),
                         f.getValue().isValueNode() ? f.getValue().asText() : f.getValue().toString()));
@@ -496,7 +478,7 @@ public class Responder implements Runnable {
         Integer ccsid = headerInt(resp, "X-MQ-Character-Set");
         Integer expiry = headerInt(resp, "X-MQ-Expiry");
         Integer messageType = resp.headers().firstValue("X-MQ-Message-Type")
-                .map(MqApi::parseMessageType).orElse(MQConstants.MQMT_REPLY);
+                .map(HeaderCodec::parseMessageType).orElse(MQConstants.MQMT_REPLY);
         String format = resp.headers().firstValue("X-MQ-Format").orElse(null);
 
         byte[] body = resp.body();
@@ -507,9 +489,11 @@ public class Responder implements Runnable {
             // тело стаба приходит в кодировке его Content-Type (дефолт UTF-8); в сообщение оно должно лечь
             // в целевом CCSID (X-MQ-Character-Set стаба, иначе 1208) — иначе метаданные MQMD будут врать
             Charset from = responseCharset(resp);
-            Charset to = ccsid != null
-                    ? Messages.charsetFor(ccsid, MQConstants.MQENC_NATIVE)
-                    : StandardCharsets.UTF_8;
+            Charset to = ccsid != null ? Messages.charsetOrNull(ccsid, MQConstants.MQENC_NATIVE) : StandardCharsets.UTF_8;
+            if (to == null) {
+                // иначе в MQMD ушёл бы заявленный CCSID при байтах в UTF-8
+                throw new IllegalArgumentException("X-MQ-Character-Set: CCSID " + ccsid + " is not supported");
+            }
             if (!from.equals(to)) body = new String(body, from).getBytes(to);
         }
 
@@ -597,19 +581,7 @@ public class Responder implements Runnable {
     }
 
     private static Charset responseCharset(HttpResponse<byte[]> resp) {
-        String ct = resp.headers().firstValue("Content-Type").orElse("");
-        int i = ct.toLowerCase(Locale.ROOT).indexOf("charset=");
-        if (i >= 0) {
-            String cs = ct.substring(i + "charset=".length()).trim();
-            int semi = cs.indexOf(';');
-            if (semi >= 0) cs = cs.substring(0, semi);
-            try {
-                return Charset.forName(cs.replace("\"", "").trim());
-            } catch (Exception ignored) {
-                // нераспознанный charset — считаем UTF-8
-            }
-        }
-        return StandardCharsets.UTF_8;
+        return HeaderCodec.contentTypeCharset(resp.headers().firstValue("Content-Type").orElse(null), false);
     }
 
     private static Integer headerInt(HttpResponse<byte[]> resp, String name) {

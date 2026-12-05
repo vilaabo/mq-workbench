@@ -320,6 +320,67 @@ check("after с чужим MsgId -> 404", st == 404, f"{st} {bd[:150]}")
 st, hd, bd = call("DELETE", "/queues/DEV.QUEUE.1/messages")
 check("purge 5 (после пагинации)", json.loads(bd)["purged"] == 5, bd[:150])
 
+# 23. Список очередей (PCF). У пользователя может не быть прав на PCF — тогда 403 с объяснением
+st, hd, bd = call("GET", "/queues?name=DEV.*")
+if st == 200:
+    names = [q["name"] for q in json.loads(bd)["queues"]]
+    check("список очередей содержит DEV.QUEUE.1", "DEV.QUEUE.1" in names, names)
+else:
+    check("список очередей: 403 с объяснением прав PCF",
+          st == 403 and "PCF" in (json.loads(bd).get("cause") or ""), f"{st} {bd[:300]}")
+
+# 24. next с ожиданием: сообщение приходит через 1.5 с, а запрос его дожидается
+def put_later():
+    time.sleep(1.5)
+    call("POST", "/queues/DEV.QUEUE.1/messages", b'{"late":true}', {"Content-Type": "application/json"})
+
+
+threading.Thread(target=put_later, daemon=True).start()
+t0 = time.time()
+st, hd, bd = call("GET", "/queues/DEV.QUEUE.1/messages/next?waitSeconds=10")
+check("GET next дожидается сообщения", st == 200 and bd == b'{"late":true}' and time.time() - t0 >= 1,
+      f"{st} {bd[:100]} {time.time() - t0:.1f}s")
+st, hd, bd = call("GET", "/queues/DEV.QUEUE.1/messages")
+check("GET next не забирает сообщение", json.loads(bd)["depth"] == 1, bd[:100])
+call("DELETE", "/queues/DEV.QUEUE.1/messages")
+
+# 25. Фильтр по CorrelId: browse и DELETE next выбирают только своё
+corr_a, corr_b = "AA".ljust(48, "0"), "BB".ljust(48, "0")
+for c, body in ((corr_a, b"a"), (corr_b, b"b")):
+    call("POST", "/queues/DEV.QUEUE.2/messages", body, {"Content-Type": "text/plain", "X-MQ-Correlation-Id": c})
+st, hd, bd = call("GET", f"/queues/DEV.QUEUE.2/messages?correlationId={corr_b}")
+br = json.loads(bd)
+check("browse с correlationId", br["returned"] == 1 and br["messages"][0]["correlationId"] == corr_b, bd[:200])
+st, hd, bd = call("DELETE", f"/queues/DEV.QUEUE.2/messages/next?correlationId={corr_b}")
+check("DELETE next по CorrelId забирает своё", st == 200 and bd == b"b", f"{st} {bd[:60]}")
+st, hd, bd = call("GET", "/queues/DEV.QUEUE.2/messages")
+check("чужое сообщение осталось", json.loads(bd)["depth"] == 1, bd[:100])
+call("DELETE", "/queues/DEV.QUEUE.2/messages")
+
+# 26. Пустая очередь: next с ожиданием 1 с -> 404, без зависания
+t0 = time.time()
+st, hd, bd = call("DELETE", "/queues/DEV.QUEUE.3/messages/next?waitSeconds=1")
+check("next на пустой очереди -> 404", st == 404 and json.loads(bd)["details"] == "MQRC_NO_MSG_AVAILABLE"
+      and time.time() - t0 < 5, f"{st} {bd[:150]} {time.time() - t0:.1f}s")
+
+# 27. RPC с опечаткой в replyQueue: 404, и запрос в интеграцию не уходит
+st, hd, bd = call("POST", "/rpc?requestQueue=DEV.QUEUE.2&replyQueue=NO.SUCH.QUEUE&timeoutSeconds=2",
+                  b"{}", {"Content-Type": "application/json"})
+depth = json.loads(call("GET", "/queues/DEV.QUEUE.2/messages")[2])["depth"]
+check("rpc: опечатка в replyQueue -> 404 без осиротевшего запроса", st == 404 and depth == 0,
+      f"{st} depth={depth} {bd[:150]}")
+
+# 28. browse читает 32 КБ, но bodyLength — полная длина тела
+big = b'{"pad":"' + b"x" * (100 * 1024) + b'"}'
+call("POST", "/queues/DEV.QUEUE.1/messages", big, {"Content-Type": "application/json",
+                                                   "X-MQ-Properties": '{"operation":"Big"}'})
+m = json.loads(call("GET", "/queues/DEV.QUEUE.1/messages")[2])["messages"][0]
+check("browse: bodyLength полный при усечённом чтении", m["bodyTruncated"] is True and m["bodyLength"] == len(big)
+      and m["properties"] == {"operation": "Big"}, json.dumps({k: m[k] for k in ("bodyLength", "bodyTruncated")}))
+st, hd, bd = call("GET", f"/queues/DEV.QUEUE.1/messages/{m['messageId']}")
+check("полное тело — через чтение одного сообщения", st == 200 and bd == big, f"{st} len={len(bd)}")
+call("DELETE", "/queues/DEV.QUEUE.1/messages")
+
 print(f"\n=== {len(PASS)} passed, {len(FAIL)} failed ===")
 if FAIL:
     print("FAILED:", *FAIL, sep="\n  ")
