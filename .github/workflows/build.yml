@@ -26,3 +26,29 @@ jobs:
         with:
           name: test-report
           path: app/build/reports/tests/test
+
+  image:
+    # Dockerfile проверяется на каждом PR, а не впервые при релизе: образ собирается и стартует
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: mq-workbench:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: The container starts and reports itself healthy (no MQ needed for liveness)
+        run: |
+          docker run -d --name mqwb -e MQ_HOST=localhost -e MQ_PORT=1 -e MQ_CHANNEL=X -e MQ_QMGR=QM1 mq-workbench:ci
+          for i in $(seq 1 30); do
+            if [ "$(docker inspect -f '{{.State.Health.Status}}' mqwb)" = healthy ]; then
+              echo "healthy after $((i * 2)) s"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs mqwb
+          exit 1

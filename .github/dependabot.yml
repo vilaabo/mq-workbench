@@ -12,3 +12,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # базовые образы в Dockerfile; Java остаётся 21 — переход на новую LTS делается отдельно
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: eclipse-temurin
+        update-types: ["version-update:semver-major"]

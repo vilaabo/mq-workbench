@@ -49,10 +49,11 @@ flowchart LR
 - Ошибки MQ маппятся на честные HTTP-статусы с символьными именами кодов (`MQRC_UNKNOWN_OBJECT_NAME` → 404)
 - **Swagger UI** на `/swagger`, спека OpenAPI 3.1 на `/openapi.json`
 - Необязательный **токен API** для общих стендов, с кнопкой **Authorize** в Swagger UI
+- **Docker-образ** и compose-файл для стенда; `/health/live` и `/health/ready` для проб
 
 ## Быстрый старт
 
-Требуется **JDK 21** (для запуска jar) и доступный менеджер очередей IBM MQ. Docker нужен только для e2e-наборов.
+Требуется доступный менеджер очередей IBM MQ и **JDK 21** для запуска jar либо Docker для запуска образа. Docker нужен и e2e-наборам.
 
 Скачайте `mq-workbench.jar` из [релизов](https://github.com/vilaabo/mq-workbench/releases) или соберите сами:
 
@@ -79,6 +80,21 @@ curl http://localhost:8080/queues/DEV.QUEUE.1/messages
 ```
 
 Дальше открывайте **http://localhost:8080/swagger** — там весь остальной API.
+
+### Docker
+
+[compose.yml](compose.yml) запускает сервис на стенде, рядом с уже существующими менеджером очередей и WireMock:
+
+```bash
+cp .env.example .env    # MQ_HOST, MQ_PORT, MQ_CHANNEL, MQ_QMGR, MQ_USER/MQ_PASSWORD, API_TOKEN
+docker compose up -d --build
+```
+
+- Образ собирается из исходников, так что JDK на стенде не нужен. Релизные образы публикуются как `ghcr.io/vilaabo/mq-workbench:<версия>` (а также `:<major>.<minor>` и `:latest`).
+- Респондеры сохраняются в `/data/responders.json` на томе `responders` и переживают пересоздание контейнера; при запуске через `docker run` смонтируйте том на `/data`.
+- Внутри контейнера `localhost` — это сам контейнер: `MQ_HOST` и `wiremockUrl` респондеров должны быть адресами, доступными из него.
+- `MQWB_PORT` в `.env` меняет опубликованный порт (по умолчанию `8080`); дополнительные опции JVM — в `JAVA_TOOL_OPTIONS`.
+- Healthcheck контейнера вызывает `/health/live`. При `docker stop` респондеры возвращают сообщение, которое обрабатывали, в очередь; `stop_grace_period: 30s` оставляет на это время.
 
 ### Конфигурация
 
@@ -400,7 +416,7 @@ python3 e2e/responder-e2e.py
 
 Issues и pull request'ы приветствуются, на английском или русском. Пожалуйста, держите оба README синхронными и прогоняйте оба e2e-набора против локального менеджера очередей перед тем, как открывать PR: CI собирает проект и гоняет unit-тесты, но обращаться к MQ ему не к чему.
 
-**Релизы.** Версия живёт в `gradle.properties` и через jar попадает в проверки здоровья и спецификацию OpenAPI. Запушьте тег `vX.Y.Z`: workflow релиза соберёт и протестирует проект с этой версией и приложит `mq-workbench.jar` к релизу на GitHub.
+**Релизы.** Версия живёт в `gradle.properties` и через jar попадает в проверки здоровья и спецификацию OpenAPI. Запушьте тег `vX.Y.Z`: workflow релиза соберёт и протестирует проект с этой версией и приложит `mq-workbench.jar` к релизу на GitHub, а затем опубликует образ в `ghcr.io`.
 
 ## Структура проекта
 
@@ -445,6 +461,7 @@ e2e/
 ├── run.sh                   IBM MQ + WireMock в контейнерах, затем оба набора
 ├── e2e.py                   набор по основному API (70 проверок)
 └── responder-e2e.py         набор по респондерам (29 проверок)
+Dockerfile, compose.yml      образ (собирается из исходников) и его запуск на стенде
 ```
 
 ## Лицензия

@@ -49,10 +49,11 @@ flowchart LR
 - MQ errors mapped to honest HTTP statuses with symbolic reason names (`MQRC_UNKNOWN_OBJECT_NAME` → 404)
 - **Swagger UI** at `/swagger`, OpenAPI 3.1 spec at `/openapi.json`
 - Optional **API token** for shared stands, with an **Authorize** button in Swagger UI
+- **Docker image** and a compose file for a stand; `/health/live` and `/health/ready` for probes
 
 ## Quick start
 
-Requirements: **JDK 21** (to run the jar) and a reachable IBM MQ queue manager. Docker is needed only for the test suites.
+Requirements: a reachable IBM MQ queue manager, and **JDK 21** to run the jar or Docker to run the image. The test suites use Docker too.
 
 Download `mq-workbench.jar` from [Releases](https://github.com/vilaabo/mq-workbench/releases), or build it yourself:
 
@@ -79,6 +80,21 @@ curl http://localhost:8080/queues/DEV.QUEUE.1/messages
 ```
 
 Then open **http://localhost:8080/swagger** to explore the rest.
+
+### Docker
+
+[compose.yml](compose.yml) runs the service on a stand, next to the existing queue manager and WireMock:
+
+```bash
+cp .env.example .env    # MQ_HOST, MQ_PORT, MQ_CHANNEL, MQ_QMGR, MQ_USER/MQ_PASSWORD, API_TOKEN
+docker compose up -d --build
+```
+
+- The image is built from source, so the stand needs no JDK. Release images are published as `ghcr.io/vilaabo/mq-workbench:<version>` (also `:<major>.<minor>` and `:latest`).
+- Responders are saved to `/data/responders.json` on the `responders` volume and survive re-creating the container; with plain `docker run`, mount a volume on `/data`.
+- Inside the container `localhost` is the container itself: `MQ_HOST` and each responder's `wiremockUrl` must be addresses reachable from it.
+- `MQWB_PORT` in `.env` changes the published port (default `8080`); extra JVM options go to `JAVA_TOOL_OPTIONS`.
+- The container health check calls `/health/live`. On `docker stop` the responders put the message in progress back on the queue; `stop_grace_period: 30s` leaves time for that.
 
 ### Configuration
 
@@ -400,7 +416,7 @@ Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN
 
 Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync, and run both e2e suites against a local queue manager before opening a PR — CI builds the project and runs the unit tests, but has no MQ to talk to.
 
-**Releases.** The version lives in `gradle.properties` and reaches the health checks and the OpenAPI spec through the jar. Push a tag `vX.Y.Z`: the release workflow builds and tests with that version and attaches `mq-workbench.jar` to the GitHub release.
+**Releases.** The version lives in `gradle.properties` and reaches the health checks and the OpenAPI spec through the jar. Push a tag `vX.Y.Z`: the release workflow builds and tests with that version and attaches `mq-workbench.jar` to the GitHub release, then publishes the image to `ghcr.io`.
 
 ## Project layout
 
@@ -445,6 +461,7 @@ e2e/
 ├── run.sh                   IBM MQ + WireMock in containers, then both suites
 ├── e2e.py                   core API suite (70 checks)
 └── responder-e2e.py         responder suite (29 checks)
+Dockerfile, compose.yml      the image (built from source) and running it on a stand
 ```
 
 ## License
