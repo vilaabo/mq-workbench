@@ -2,7 +2,7 @@ package me.waldemar.mqworkbench.http;
 
 import com.ibm.mq.MQException;
 import com.ibm.mq.constants.MQConstants;
-import io.javalin.Javalin;
+import io.javalin.config.RoutesConfig;
 import io.javalin.http.Context;
 import io.javalin.http.HttpStatus;
 import me.waldemar.mqworkbench.codec.BadInput;
@@ -21,7 +21,7 @@ final class ErrorMapping {
 
     private ErrorMapping() {}
 
-    static void register(Javalin app) {
+    static void register(RoutesConfig app) {
         app.exception(BadInput.class, (e, ctx) -> json(ctx, HttpStatus.BAD_REQUEST, ErrorResponse.of("Bad request", e.getMessage())));
         app.exception(IllegalArgumentException.class, (e, ctx) ->
                 json(ctx, HttpStatus.BAD_REQUEST, ErrorResponse.of("Bad request", e.getMessage())));

@@ -1,7 +1,7 @@
 [versions]
 ibm-mq = "9.4.5.1"
-javalin = "6.3.0"
-javalin-openapi = "6.3.0"
+javalin = "7.3.0"
+javalin-openapi = "7.3.0"
 jackson = "2.23.0"
 slf4j = "2.0.13"
 # версия задаётся и в OpenApiDocs.SWAGGER_UI_VERSION — HttpApiTest проверяет, что страница её находит

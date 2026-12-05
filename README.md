@@ -47,7 +47,7 @@ flowchart LR
 - Unwraps header chains: RFH2 (including RFH2→RFH2) and MQDLH, so dead-letter queues show the reason as `dlh.Reason`
 - Reused MQ connections: an API call does not wait for a connect handshake, and broken connections are detected and replaced — network drops and queue manager restarts never require a service restart
 - MQ errors mapped to honest HTTP statuses with symbolic reason names (`MQRC_UNKNOWN_OBJECT_NAME` → 404)
-- **Swagger UI** at `/swagger`, OpenAPI 3.0 spec at `/openapi.json`
+- **Swagger UI** at `/swagger`, OpenAPI 3.1 spec at `/openapi.json`
 - Optional **API token** for shared stands, with an **Authorize** button in Swagger UI
 
 ## Quick start

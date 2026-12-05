@@ -150,10 +150,10 @@ class HttpApiTest {
         }
 
         @Test
-        void specStaysWithinOpenApi30() throws Exception {
+        void specIsOpenApi31WithUsableExamples() throws Exception {
             JsonNode spec = spec(app);
-            assertEquals("3.0.3", spec.get("openapi").asText());
-            assertTrue(spec.at("/info/license/identifier").isMissingNode(), "license.identifier is OpenAPI 3.1 only");
+            assertTrue(spec.get("openapi").asText().startsWith("3.1"), spec.get("openapi").asText());
+            assertEquals("MIT", spec.at("/info/license/name").asText());
             // JSON-примеры — объекты, а не строки с экранированным JSON (их ловит линтер и путает Postman)
             assertTrue(spec.at("/paths/~1queues~1{queue}~1messages/post/requestBody/content/application~1json/example")
                     .isObject());

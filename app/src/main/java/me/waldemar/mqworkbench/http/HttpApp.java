@@ -13,7 +13,7 @@ import io.javalin.openapi.OpenApiDescription;
 import io.javalin.openapi.OpenApiResponse;
 import io.javalin.openapi.plugin.OpenApiPlugin;
 import io.javalin.openapi.plugin.swagger.SwaggerPlugin;
-import io.javalin.security.RouteRole;
+import io.javalin.config.RoutesConfig;
 import me.waldemar.mqworkbench.config.AppConfig;
 import me.waldemar.mqworkbench.config.BuildInfo;
 import me.waldemar.mqworkbench.mq.MqService;
@@ -39,9 +39,7 @@ public final class HttpApp {
         this.cfg = cfg;
         this.mq = mq;
         this.security = new ApiSecurity(cfg.apiToken());
-        this.javalin = create();
-        routes(new QueueRoutes(mq, directory), new ResponderRoutes(responders));
-        ErrorMapping.register(javalin);
+        this.javalin = create(new QueueRoutes(mq, directory), new ResponderRoutes(responders));
     }
 
     public Javalin javalin() {
@@ -52,13 +50,15 @@ public final class HttpApp {
         return security.tokenRequired();
     }
 
-    private Javalin create() {
+    /** В Javalin 7 всё — маршруты, обработчики ошибок, плагины — объявляется до запуска, в одном месте. */
+    private Javalin create(QueueRoutes q, ResponderRoutes r) {
+        boolean tokenRequired = security.tokenRequired();
         return Javalin.create(config -> {
-            config.showJavalinBanner = false;
+            config.startup.showJavalinBanner = false;
             // Пул платформенных потоков Jetty, а не виртуальные: /rpc и ожидание сообщения держат поток в
             // MQGET до 300 с, а клиент MQ ждёт внутри synchronized — на JDK 21 это закрепило бы виртуальные
             // потоки за немногими carrier-ами и остановило весь HTTP. Пула (до 250 потоков) с запасом хватает
-            config.useVirtualThreads = false;
+            config.concurrency.useVirtualThreads = false;
             // без этого /queues/{q}/messages/ (пустой messageId) матчится на коллекцию,
             // и DELETE с оборванным id очистил бы всю очередь вместо 404
             config.router.ignoreTrailingSlashes = false;
@@ -68,72 +68,64 @@ public final class HttpApp {
                     .enable(SerializationFeature.INDENT_OUTPUT)
                     // лишние поля в теле (например, скопированный вывод GET /responders) не должны ронять запрос
                     .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)));
-            config.registerPlugin(new OpenApiPlugin(openApi -> openApi
-                    .withDocumentationPath("/openapi.json")
-                    .withRoles(ApiSecurity.Access.PUBLIC)
-                    .withDefinitionConfiguration((version, definition) -> {
-                        definition
-                                .withInfo(info -> {
-                                    info.setTitle("mq-workbench");
-                                    info.setVersion(BuildInfo.VERSION);
-                                    info.setDescription(OpenApiDocs.description(security.tokenRequired()));
-                                    info.withLicense(license -> {
-                                        license.setName("MIT");
-                                        // identifier появился только в OpenAPI 3.1; спека 3.0.3 допускает url
-                                        license.setUrl("https://opensource.org/licenses/MIT");
-                                    });
-                                })
-                                // относительный адрес: «Try it out» идёт туда же, откуда открыт Swagger UI,
-                                // а не на localhost машины, где открыт браузер
-                                .withServer(server -> {
-                                    server.setUrl("/");
-                                    server.setDescription("This mq-workbench instance");
-                                })
-                                .withDefinitionProcessor(spec -> OpenApiDocs.process(spec, security.tokenRequired()));
-                        if (security.tokenRequired()) {
-                            definition.withSecurity(sec -> sec
-                                    .withBearerAuth(ApiSecurity.SCHEME_NAME)
-                                    .withGlobalSecurity(ApiSecurity.SCHEME_NAME));
-                        }
-                    })));
-            config.registerPlugin(new SwaggerPlugin(swagger -> {
-                swagger.setDocumentationPath("/openapi.json");
-                swagger.setUiPath("/swagger");
-                swagger.setRoles(new RouteRole[]{ApiSecurity.Access.PUBLIC});
-                swagger.setTitle("mq-workbench API");
-                swagger.setVersion(OpenApiDocs.SWAGGER_UI_VERSION);
-                // разделы в порядке из спецификации (очереди, респондеры, сервис), а не по алфавиту.
-                // Значение вставляется в JS страницы как есть (дефолт — "'alpha'" с кавычками),
-                // поэтому здесь JS-выражение null, а не пустая строка — та ломает страницу
-                swagger.setTagsSorter("null");
-                // иначе браузер отправляет адрес спецификации внутреннего стенда на validator.swagger.io
-                swagger.setValidatorUrl("none");
+
+            config.registerPlugin(new OpenApiPlugin(openApi -> {
+                openApi.withDocumentationPath("/openapi.json")
+                        .withRoles(ApiSecurity.Access.PUBLIC)
+                        .withDefinitionConfiguration((version, schema) -> {
+                            schema.info(info -> info
+                                    .title("mq-workbench")
+                                    .version(BuildInfo.VERSION)
+                                    .description(OpenApiDocs.description(tokenRequired))
+                                    .withLicense(license -> license.name("MIT").url("https://opensource.org/licenses/MIT")));
+                            // относительный адрес: «Try it out» идёт туда же, откуда открыт Swagger UI,
+                            // а не на localhost машины, где открыт браузер
+                            schema.server(server -> server.url("/").description("This mq-workbench instance"));
+                            if (tokenRequired) {
+                                schema.withBearerAuth(ApiSecurity.SCHEME_NAME).withGlobalSecurity(ApiSecurity.SCHEME_NAME);
+                            }
+                        });
+                openApi.definitionProcessor = spec -> OpenApiDocs.process(spec, tokenRequired);
             }));
+            config.registerPlugin(new SwaggerPlugin(swagger -> swagger
+                    .withDocumentationPath("/openapi.json")
+                    .withUiPath("/swagger")
+                    .withRoles(ApiSecurity.Access.PUBLIC)
+                    .withTitle("mq-workbench API")
+                    .withVersion(OpenApiDocs.SWAGGER_UI_VERSION)
+                    // разделы в порядке из спецификации (очереди, респондеры, сервис), а не по алфавиту.
+                    // Значение вставляется в JS страницы как есть (дефолт — "'alpha'" с кавычками),
+                    // поэтому здесь JS-выражение null, а не пустая строка — та ломает страницу
+                    .withTagsSorter("null")
+                    // иначе браузер отправляет адрес спецификации внутреннего стенда на validator.swagger.io
+                    .withValidatorUrl("none")));
+
+            routes(config.routes, q, r);
+            ErrorMapping.register(config.routes);
         });
     }
 
-    private void routes(QueueRoutes q, ResponderRoutes r) {
-        Javalin app = javalin;
-        app.beforeMatched(security::check);
+    private void routes(RoutesConfig routes, QueueRoutes q, ResponderRoutes r) {
+        routes.beforeMatched(security::check);
 
-        app.get("/health", this::health, ApiSecurity.Access.PUBLIC);
+        routes.get("/health", this::health, ApiSecurity.Access.PUBLIC);
 
-        app.get("/queues", q::listQueues);
-        app.get("/queues/{queue}", q::queueInfo);
-        app.get("/queues/{queue}/messages", q::browse);
-        app.post("/queues/{queue}/messages", q::put);
-        app.delete("/queues/{queue}/messages", q::purge);
-        app.get("/queues/{queue}/messages/{messageId}", q::getMessage);
-        app.delete("/queues/{queue}/messages/{messageId}", q::consumeMessage);
-        app.post("/rpc", q::rpc);
+        routes.get("/queues", q::listQueues);
+        routes.get("/queues/{queue}", q::queueInfo);
+        routes.get("/queues/{queue}/messages", q::browse);
+        routes.post("/queues/{queue}/messages", q::put);
+        routes.delete("/queues/{queue}/messages", q::purge);
+        routes.get("/queues/{queue}/messages/{messageId}", q::getMessage);
+        routes.delete("/queues/{queue}/messages/{messageId}", q::consumeMessage);
+        routes.post("/rpc", q::rpc);
 
-        app.put("/responders/{name}", r::putResponder);
-        app.post("/responders", r::createResponder);
-        app.get("/responders", r::listResponders);
-        app.get("/responders/{name}", r::getResponder);
-        app.delete("/responders/{name}", r::deleteResponder);
-        app.get("/responders/{name}/journal", r::responderJournal);
-        app.post("/responders/{name}/reset", r::resetResponder);
+        routes.put("/responders/{name}", r::putResponder);
+        routes.post("/responders", r::createResponder);
+        routes.get("/responders", r::listResponders);
+        routes.get("/responders/{name}", r::getResponder);
+        routes.delete("/responders/{name}", r::deleteResponder);
+        routes.get("/responders/{name}/journal", r::responderJournal);
+        routes.post("/responders/{name}/reset", r::resetResponder);
     }
 
     @OpenApi(

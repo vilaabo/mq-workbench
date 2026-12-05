@@ -238,8 +238,8 @@ final class OpenApiDocs {
     }
 
     /**
-     * В OpenAPI 3.0 соседние с $ref ключи игнорируются: описание поля-ссылки (например, outcome в журнале)
-     * Swagger UI не показал бы. Обёртка allOf с одним $ref — стандартный способ сохранить описание.
+     * Описание поля-ссылки (например, outcome в журнале): OpenAPI 3.1 разрешает ключи рядом с $ref, но 3.0
+     * их игнорировал, и инструменты, выросшие на 3.0, их теряют. Обёртку allOf с одним $ref понимают все.
      */
     private static void describeReferencedProperties(ObjectNode spec) {
         for (JsonNode schema : spec.path("components").path("schemas")) {

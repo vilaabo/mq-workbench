@@ -16,7 +16,7 @@ dependencies {
     implementation(libs.slf4j.simple)
 
     // OpenAPI-спека генерируется annotation-процессором из @OpenApi на хендлерах; UI на /swagger.
-    // Плагин тянет Swagger UI 3.x (2021) — подключаем актуальный webjar
+    // Swagger UI — свой webjar, а не тот, что тянет плагин: версия под нашим контролем (OpenApiDocs.SWAGGER_UI_VERSION)
     implementation(libs.javalin.openapi.plugin)
     implementation(libs.javalin.swagger.plugin)
     annotationProcessor(libs.javalin.openapi.processor)
