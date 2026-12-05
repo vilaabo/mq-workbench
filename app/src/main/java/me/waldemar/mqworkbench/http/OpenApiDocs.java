@@ -22,7 +22,10 @@ final class OpenApiDocs {
     static final String SWAGGER_UI_VERSION = "5.36.0";
 
     /** Пути, открытые без токена; маршруты в HttpApp помечены ролью PUBLIC (проверяется тестом). */
-    static final Set<String> PUBLIC_PATHS = Set.of("/health");
+    static final Set<String> PUBLIC_PATHS = Set.of("/health/live", "/health/ready", "/health");
+
+    /** Операции раздела service, которые в MQ не ходят: им не нужны ответы об ошибках MQ. */
+    static final Set<String> WITHOUT_MQ = Set.of("/health/live");
 
     private static final String ERROR_SCHEMA_REF = "#/components/schemas/ErrorResponse";
 
@@ -60,7 +63,8 @@ final class OpenApiDocs {
                     + "transient failures are retried, and the request is dropped after 3 attempts. Stopping a "
                     + "responder returns the request it was processing to the queue.\n\n"
                     + "Responders are saved to RESPONDERS_FILE when it is set, and restored on start."},
-            {"service", "Service health."}
+            {"service", "Health checks for probes and monitoring, open without the API token: "
+                    + "`/health/live` — the service is running, `/health/ready` — the queue manager answers too."}
     };
 
     /** Заголовок X-MQ-*: имя, тип, описание, пример. */
@@ -138,7 +142,7 @@ final class OpenApiDocs {
                 + "for MQ integrations.\n\n"
                 + "Message body = HTTP body; MQMD and RFH2 metadata = `X-MQ-*` headers.\n\n";
         if (tokenRequired) {
-            return base + "**Authentication:** every call except `/health` and this documentation needs "
+            return base + "**Authentication:** every call except the health checks and this documentation needs "
                     + "`Authorization: Bearer <API_TOKEN>` — here, press **Authorize** and paste the token. "
                     + "Any token holder can run destructive operations (consume, purge) on every queue the "
                     + "configured MQ user can access.";
@@ -178,7 +182,9 @@ final class OpenApiDocs {
                 if (PUTS_MESSAGE.contains(id)) addRequestHeaders(operation, "requestReply".equals(id));
                 if (RETURNS_MESSAGE.contains(id)) addResponseHeaders(operation);
                 String tag = operation.at("/tags/0").asText();
-                if (tag.equals("queues") || tag.equals("service")) addMqResponses(operation, path.getKey());
+                if ((tag.equals("queues") || tag.equals("service")) && !WITHOUT_MQ.contains(path.getKey())) {
+                    addMqResponses(operation, path.getKey());
+                }
                 // процессор аннотаций пишет каждой операции "security": [] — явное «без авторизации»,
                 // которое перекрыло бы глобальное требование, и Swagger UI не отправил бы токен
                 operation.putArray("security");

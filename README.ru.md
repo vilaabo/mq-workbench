@@ -100,7 +100,7 @@ curl http://localhost:8080/queues/DEV.QUEUE.1/messages
 
 ### Аутентификация
 
-Если задан `API_TOKEN`, каждый вызов, кроме `GET /health`, `/swagger` и `/openapi.json`, должен нести заголовок `Authorization: Bearer <API_TOKEN>`, иначе ответ — `401`. В Swagger UI нажмите **Authorize** и вставьте токен — дальше «Try it out» отправляет его с каждым вызовом.
+Если задан `API_TOKEN`, каждый вызов, кроме проверок здоровья (`/health/live`, `/health/ready`, `/health`), `/swagger` и `/openapi.json`, должен нести заголовок `Authorization: Bearer <API_TOKEN>`, иначе ответ — `401`. В Swagger UI нажмите **Authorize** и вставьте токен — дальше «Try it out» отправляет его с каждым вызовом.
 
 ```bash
 export API_TOKEN=$(openssl rand -hex 32)   # раздайте команде
@@ -117,11 +117,11 @@ curl -H "Authorization: Bearer $API_TOKEN" http://stand:8080/responders
 |---|---|
 | **queues** — ручная работа | `GET /queues` · `GET /queues/{queue}` · `GET`/`POST`/`DELETE /queues/{queue}/messages` (browse / put / purge) · `GET`/`DELETE /queues/{queue}/messages/{messageId}` (прочитать / забрать одно, `next` — первое) · `POST /rpc` |
 | **responders** — листенеры с WireMock | `PUT`/`GET`/`DELETE /responders/{name}` · `GET /responders` · `GET /responders/{name}/journal` · `POST /responders/{name}/reset` · `POST /responders` (устарел, используйте `PUT`) |
-| **service** | `GET /health` |
+| **service** | `GET /health/live` · `GET /health/ready` · `GET /health` (устарел, то же, что `/health/ready`) |
 
-### GET /health
+### GET /health/live, /health/ready
 
-Открывает и сразу закрывает соединение с менеджером очередей. `200` с `{"status","qmgr","host","version"}` либо `403` / `502` / `500` с именем кода MQ.
+`/health/live` отвечает `200` с `{"status","version"}`, не обращаясь к MQ, — это liveness-проба: недоступность менеджера очередей не повод перезапускать сервис. `/health/ready` обращается к менеджеру очередей: `200` с `{"status","qmgr","host","version"}` либо `403` / `502` / `500` с именем кода MQ — это readiness-проба. `GET /health` — прежнее имя `/health/ready`, оставлено для существующих проб.
 
 ### GET /queues?name=DEV.*
 
@@ -365,7 +365,7 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 
 Unit-тестам менеджер очередей не нужен, они запускаются при сборке: `./gradlew test`. Они проверяют конфигурацию, контроль доступа, кодек `X-MQ-*` (реплей заголовков, строгие кодировки, бюджет заголовков), разбор ответов PCF, HTTP-слой целиком — маршруты, спецификацию OpenAPI и Swagger UI — и обработку сообщений респондером против поддельного WireMock: ответы и корреляцию, молчание, ошибки стаба, повторы, недоступный стаб, журнал и файл респондеров.
 
-Два e2e-набора гоняются против настоящего IBM MQ (и WireMock для респондеров) — суммарно 97 проверок: put/browse/get/consume/purge, свойства RFH2 и реплей папок, постраничный обход, ожидание следующего сообщения, фильтры по CorrelId, список очередей, алиасы, RPC round-trip и таймаут, бинарные тела, UTF-8/UTF-16, валидация ввода, коды ошибок, жизненный цикл респондеров, статистика, журнал, контракт со стабом, идемпотентный PUT и возврат сообщения в очередь, когда респондер остановлен посреди обработки.
+Два e2e-набора гоняются против настоящего IBM MQ (и WireMock для респондеров) — суммарно 99 проверок: put/browse/get/consume/purge, свойства RFH2 и реплей папок, постраничный обход, ожидание следующего сообщения, фильтры по CorrelId, список очередей, алиасы, RPC round-trip и таймаут, бинарные тела, UTF-8/UTF-16, валидация ввода, коды ошибок, жизненный цикл респондеров, статистика, журнал, контракт со стабом, идемпотентный PUT и возврат сообщения в очередь, когда респондер остановлен посреди обработки.
 
 ```bash
 # 1. IBM MQ Advanced for Developers (на Apple Silicon добавьте --platform linux/amd64)
@@ -400,7 +400,7 @@ python3 e2e/responder-e2e.py
 
 Issues и pull request'ы приветствуются, на английском или русском. Пожалуйста, держите оба README синхронными и прогоняйте оба e2e-набора против локального менеджера очередей перед тем, как открывать PR: CI собирает проект и гоняет unit-тесты, но обращаться к MQ ему не к чему.
 
-**Релизы.** Версия живёт в `gradle.properties` и через jar попадает в `/health` и спецификацию OpenAPI. Запушьте тег `vX.Y.Z`: workflow релиза соберёт и протестирует проект с этой версией и приложит `mq-workbench.jar` к релизу на GitHub.
+**Релизы.** Версия живёт в `gradle.properties` и через jar попадает в проверки здоровья и спецификацию OpenAPI. Запушьте тег `vX.Y.Z`: workflow релиза соберёт и протестирует проект с этой версией и приложит `mq-workbench.jar` к релизу на GitHub.
 
 ## Структура проекта
 
@@ -443,7 +443,7 @@ app/src/main/java/me/waldemar/mqworkbench/
 app/src/test/java/me/waldemar/mqworkbench/   unit-тесты, те же пакеты, MQ не нужен
 e2e/
 ├── run.sh                   IBM MQ + WireMock в контейнерах, затем оба набора
-├── e2e.py                   набор по основному API (68 проверок)
+├── e2e.py                   набор по основному API (70 проверок)
 └── responder-e2e.py         набор по респондерам (29 проверок)
 ```
 

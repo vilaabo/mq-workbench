@@ -108,7 +108,9 @@ public final class HttpApp {
     private void routes(RoutesConfig routes, QueueRoutes q, ResponderRoutes r) {
         routes.beforeMatched(security::check);
 
-        routes.get("/health", this::health, ApiSecurity.Access.PUBLIC);
+        routes.get("/health/live", this::live, ApiSecurity.Access.PUBLIC);
+        routes.get("/health/ready", this::ready, ApiSecurity.Access.PUBLIC);
+        routes.get("/health", this::legacyHealth, ApiSecurity.Access.PUBLIC);
 
         routes.get("/queues", q::listQueues);
         routes.get("/queues/{queue}", q::queueInfo);
@@ -129,19 +131,54 @@ public final class HttpApp {
     }
 
     @OpenApi(
-            path = "/health",
+            path = "/health/live",
             methods = HttpMethod.GET,
-            operationId = "getHealth",
-            summary = "Check the queue manager connection",
-            description = "Opens a connection to the queue manager and closes it. Open without the API token, "
-                    + "so it can serve as a liveness probe.",
+            operationId = "getLiveness",
+            summary = "Check that the service is running",
+            description = "Answers without touching MQ, so an outage of the queue manager does not get the service "
+                    + "restarted: use it as the liveness probe. Open without the API token.",
             tags = "service",
-            responses = @OpenApiResponse(status = "200", description = "Connection established",
+            responses = @OpenApiResponse(status = "200", description = "The service is up",
+                    content = @OpenApiContent(from = LiveResponse.class)))
+    private void live(Context ctx) {
+        ctx.json(new LiveResponse("ok", BuildInfo.VERSION));
+    }
+
+    @OpenApi(
+            path = "/health/ready",
+            methods = HttpMethod.GET,
+            operationId = "getReadiness",
+            summary = "Check the queue manager connection",
+            description = "Makes a call to the queue manager: 200 means queue operations can be served, an error "
+                    + "says what is wrong with the connection. Use it as the readiness probe. Open without the "
+                    + "API token.",
+            tags = "service",
+            responses = @OpenApiResponse(status = "200", description = "The queue manager answers",
                     content = @OpenApiContent(from = HealthResponse.class)))
-    private void health(Context ctx) throws MQException, IOException {
+    private void ready(Context ctx) throws MQException, IOException {
         mq.ping();
         ctx.json(new HealthResponse("ok", cfg.qmgr(), cfg.host() + ":" + cfg.port(), BuildInfo.VERSION));
     }
+
+    @OpenApi(
+            path = "/health",
+            methods = HttpMethod.GET,
+            operationId = "getHealth",
+            deprecated = true,
+            summary = "Check the queue manager connection (use /health/ready)",
+            description = "Same as GET /health/ready, kept for existing probes and scripts. For a liveness probe "
+                    + "use GET /health/live: it does not depend on MQ.",
+            tags = "service",
+            responses = @OpenApiResponse(status = "200", description = "The queue manager answers",
+                    content = @OpenApiContent(from = HealthResponse.class)))
+    private void legacyHealth(Context ctx) throws MQException, IOException {
+        ready(ctx);
+    }
+
+    public record LiveResponse(
+            String status,
+            @OpenApiDescription("Service version")
+            String version) {}
 
     public record HealthResponse(
             String status,

@@ -46,7 +46,7 @@ PID=$!
 echo "== waiting for the queue manager (up to 3 min)"
 ready=0
 for i in $(seq 1 90); do
-  if curl -sf "http://localhost:$API_PORT/health" >/dev/null; then ready=1; echo "ready after $((i * 2)) s"; break; fi
+  if curl -sf "http://localhost:$API_PORT/health/ready" >/dev/null; then ready=1; echo "ready after $((i * 2)) s"; break; fi
   sleep 2
 done
 if [ "$ready" != 1 ]; then

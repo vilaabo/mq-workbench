@@ -52,6 +52,16 @@ def check(name, cond, info=""):
 for q in ("DEV.QUEUE.1", "DEV.QUEUE.2", "DEV.QUEUE.3"):
     call("DELETE", f"/queues/{q}/messages")
 
+# 0. health: liveness в MQ не ходит, readiness — ходит; /health — устаревший синоним readiness
+st, hd, bd = call("GET", "/health/live")
+check("health live 200", st == 200 and json.loads(bd).get("status") == "ok", f"{st} {bd[:200]}")
+st, hd, bd = call("GET", "/health/ready")
+ready = json.loads(bd) if st == 200 else {}
+st2, _, bd2 = call("GET", "/health")
+check("health ready 200 with qmgr, /health the same",
+      st == 200 and ready.get("qmgr") == "QM1" and st2 == 200 and json.loads(bd2).get("qmgr") == "QM1",
+      f"{st} {bd[:200]} / {st2} {bd2[:200]}")
+
 # 1. PUT простого JSON
 st, hd, bd = call("POST", "/queues/DEV.QUEUE.1/messages",
                   json.dumps({"orderId": 42}).encode(), {"Content-Type": "application/json"})

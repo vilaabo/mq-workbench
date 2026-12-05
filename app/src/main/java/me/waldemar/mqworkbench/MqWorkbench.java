@@ -69,7 +69,7 @@ public final class MqWorkbench {
             log.warn("  responders live in memory only — set RESPONDERS_FILE to keep them across restarts");
         }
         if (http.tokenRequired()) {
-            log.info("  API token required: Authorization: Bearer <API_TOKEN> (/health and the docs stay open)");
+            log.info("  API token required: Authorization: Bearer <API_TOKEN> (health checks and the docs stay open)");
         } else {
             log.warn("  NO API TOKEN — anyone who can reach this port can read, put and purge queues. "
                     + "Set API_TOKEN on any shared host.");

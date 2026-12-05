@@ -124,8 +124,12 @@ class HttpApiTest {
             assertEquals(200, send(app, "GET", bundle, null).statusCode(),
                     "webjar version in build.gradle.kts matches OpenApiDocs.SWAGGER_UI_VERSION");
 
-            // MQ недоступен — 502, но не 401
-            assertEquals(502, send(app, "GET", "/health", null).statusCode());
+            // MQ недоступен: сервис жив (liveness 200 — перезапуск не поможет), но не готов (502), и не 401
+            HttpResponse<String> live = send(app, "GET", "/health/live", null);
+            assertEquals(200, live.statusCode());
+            assertEquals(BuildInfo.VERSION, JSON.readTree(live.body()).get("version").asText());
+            assertEquals(502, send(app, "GET", "/health/ready", null).statusCode());
+            assertEquals(502, send(app, "GET", "/health", null).statusCode(), "deprecated alias of /health/ready");
         }
 
         @Test
@@ -142,7 +146,11 @@ class HttpApiTest {
             assertEquals("bearer", spec.at("/components/securitySchemes/bearerAuth/scheme").asText());
             assertEquals("/", spec.at("/servers/0/url").asText());
 
-            assertEquals(0, spec.at("/paths/~1health/get/security").size(), "/health is open");
+            for (String path : OpenApiDocs.PUBLIC_PATHS) {
+                JsonNode op = spec.at("/paths/" + path.replace("/", "~1") + "/get");
+                assertTrue(op.isObject(), path + " is documented");
+                assertEquals(0, op.get("security").size(), path + " is open");
+            }
             JsonNode put = spec.at("/paths/~1queues~1{queue}~1messages/post");
             assertTrue(put.at("/security/0").has("bearerAuth"), put.get("security").toString());
             assertEquals("#/components/schemas/ErrorResponse",
@@ -166,7 +174,7 @@ class HttpApiTest {
             JsonNode spec = spec(app);
             List<String> ids = new ArrayList<>();
             spec.get("paths").forEach(p -> p.forEach(op -> ids.add(op.get("operationId").asText())));
-            assertEquals(16, ids.size(), "operations: " + ids);
+            assertEquals(18, ids.size(), "operations: " + ids);
 
             // /rpc кладёт сообщение «в точности как POST» — значит, и принимает те же заголовки
             List<String> putHeaders = headerParams(spec.at("/paths/~1queues~1{queue}~1messages/post"));
@@ -182,9 +190,9 @@ class HttpApiTest {
             }
 
             // любая операция с MQ может получить 403/500/502 — и об этом сказано
-            spec.get("paths").forEach(p -> p.forEach(op -> {
+            spec.get("paths").fields().forEachRemaining(p -> p.getValue().forEach(op -> {
                 String tag = op.at("/tags/0").asText();
-                if (tag.equals("queues") || tag.equals("service")) {
+                if ((tag.equals("queues") || tag.equals("service")) && !OpenApiDocs.WITHOUT_MQ.contains(p.getKey())) {
                     for (String code : List.of("403", "500", "502")) {
                         assertTrue(op.at("/responses").has(code), op.get("operationId") + " lacks " + code);
                     }
@@ -193,6 +201,9 @@ class HttpApiTest {
             }));
 
             assertTrue(spec.at("/paths/~1responders/post/deprecated").asBoolean(), "POST /responders is deprecated");
+            assertTrue(spec.at("/paths/~1health/get/deprecated").asBoolean(), "GET /health is deprecated");
+            // liveness не ходит в MQ — и не обещает ошибок MQ
+            assertTrue(spec.at("/paths/~1health~1live/get/responses/502").isMissingNode());
             assertTrue(spec.at("/components/schemas/Queue").isObject(), "one Queue schema for list and single");
         }
 

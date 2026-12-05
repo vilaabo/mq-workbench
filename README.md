@@ -100,7 +100,7 @@ Prefer environment variables or `.env` for `MQ_PASSWORD` and `API_TOKEN`: comman
 
 ### Authentication
 
-With `API_TOKEN` set, every call except `GET /health`, `/swagger` and `/openapi.json` needs the header `Authorization: Bearer <API_TOKEN>`; otherwise the answer is `401`. In Swagger UI press **Authorize**, paste the token, and "Try it out" sends it with every call.
+With `API_TOKEN` set, every call except the health checks (`/health/live`, `/health/ready`, `/health`), `/swagger` and `/openapi.json` needs the header `Authorization: Bearer <API_TOKEN>`; otherwise the answer is `401`. In Swagger UI press **Authorize**, paste the token, and "Try it out" sends it with every call.
 
 ```bash
 export API_TOKEN=$(openssl rand -hex 32)   # share it with the team
@@ -117,11 +117,11 @@ Interactive docs: **`/swagger`** — generated from annotations at build time, s
 |---|---|
 | **queues** — manual work | `GET /queues` · `GET /queues/{queue}` · `GET`/`POST`/`DELETE /queues/{queue}/messages` (browse / put / purge) · `GET`/`DELETE /queues/{queue}/messages/{messageId}` (read / consume one, `next` = the first one) · `POST /rpc` |
 | **responders** — WireMock-backed listeners | `PUT`/`GET`/`DELETE /responders/{name}` · `GET /responders` · `GET /responders/{name}/journal` · `POST /responders/{name}/reset` · `POST /responders` (deprecated, use `PUT`) |
-| **service** | `GET /health` |
+| **service** | `GET /health/live` · `GET /health/ready` · `GET /health` (deprecated, same as `/health/ready`) |
 
-### GET /health
+### GET /health/live, /health/ready
 
-Opens and closes a connection to the queue manager. `200` with `{"status","qmgr","host","version"}`, or `403` / `502` / `500` with the MQ reason name.
+`/health/live` answers `200` with `{"status","version"}` without touching MQ — the liveness probe: a queue manager outage is no reason to restart the service. `/health/ready` makes a call to the queue manager: `200` with `{"status","qmgr","host","version"}`, or `403` / `502` / `500` with the MQ reason name — the readiness probe. `GET /health` is the older name of `/health/ready`, kept for existing probes.
 
 ### GET /queues?name=DEV.*
 
@@ -365,7 +365,7 @@ All errors are JSON: `{"error","details","mqCompletionCode","mqReasonCode","caus
 
 Unit tests need no queue manager and run with the build: `./gradlew test`. They cover configuration, access control, the `X-MQ-*` codec (header replay, strict charsets, header budget), PCF answer parsing, the HTTP layer as a whole — routes, the OpenAPI spec and Swagger UI — and how responders handle messages, against a fake WireMock: replies and correlation, silence, stub errors, retries, an unreachable stub, the journal and the responders file.
 
-Two end-to-end suites run against a real IBM MQ (and WireMock for responders) — 97 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, waiting for the next message, CorrelId filters, the queue list, aliases, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle, statistics, journal, the stub contract, idempotent PUT, and a message returned to the queue when its responder is stopped mid-processing.
+Two end-to-end suites run against a real IBM MQ (and WireMock for responders) — 99 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, waiting for the next message, CorrelId filters, the queue list, aliases, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle, statistics, journal, the stub contract, idempotent PUT, and a message returned to the queue when its responder is stopped mid-processing.
 
 ```bash
 # 1. IBM MQ Advanced for Developers (add --platform linux/amd64 on Apple Silicon)
@@ -400,7 +400,7 @@ Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN
 
 Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync, and run both e2e suites against a local queue manager before opening a PR — CI builds the project and runs the unit tests, but has no MQ to talk to.
 
-**Releases.** The version lives in `gradle.properties` and reaches `/health` and the OpenAPI spec through the jar. Push a tag `vX.Y.Z`: the release workflow builds and tests with that version and attaches `mq-workbench.jar` to the GitHub release.
+**Releases.** The version lives in `gradle.properties` and reaches the health checks and the OpenAPI spec through the jar. Push a tag `vX.Y.Z`: the release workflow builds and tests with that version and attaches `mq-workbench.jar` to the GitHub release.
 
 ## Project layout
 
@@ -443,7 +443,7 @@ app/src/main/java/me/waldemar/mqworkbench/
 app/src/test/java/me/waldemar/mqworkbench/   unit tests, same packages, no MQ needed
 e2e/
 ├── run.sh                   IBM MQ + WireMock in containers, then both suites
-├── e2e.py                   core API suite (68 checks)
+├── e2e.py                   core API suite (70 checks)
 └── responder-e2e.py         responder suite (29 checks)
 ```
 
