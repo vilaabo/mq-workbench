@@ -123,6 +123,13 @@ class HttpApiTest {
         }
 
         @Test
+        void versionComesFromTheBuild() throws Exception {
+            String version = spec(app).at("/info/version").asText();
+            assertTrue(version.matches("\\d+\\.\\d+\\.\\d+.*"), "version from gradle.properties, got " + version);
+            assertEquals(MqApi.API_VERSION, version);
+        }
+
+        @Test
         void specAdvertisesBearerAuth() throws Exception {
             JsonNode spec = spec(app);
             assertEquals("http", spec.at("/components/securitySchemes/bearerAuth/type").asText());

@@ -29,8 +29,20 @@ public class MqApi {
 
     private static final Logger log = LoggerFactory.getLogger(MqApi.class);
 
-    /** Версия в OpenAPI-спеке и /health; держать в согласии с релизным тегом. */
-    static final String API_VERSION = "1.3.0";
+    /** Версия в OpenAPI-спеке и /health — из сборки (gradle.properties или -Pversion в релизе). */
+    static final String API_VERSION = buildVersion();
+
+    private static String buildVersion() {
+        try (var in = MqApi.class.getResourceAsStream("/mq-workbench.properties")) {
+            if (in == null) return "dev";
+            java.util.Properties p = new java.util.Properties();
+            p.load(in);
+            String v = p.getProperty("version", "dev");
+            return v.contains("${") ? "dev" : v; // ресурс не прошёл через processResources (запуск из IDE)
+        } catch (IOException e) {
+            return "dev";
+        }
+    }
 
     private static final int RESPONSE_HEADER_SIZE = 32 * 1024;
 
