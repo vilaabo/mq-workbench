@@ -365,6 +365,8 @@ python3 e2e/e2e.py
 python3 e2e/responder-e2e.py
 ```
 
+In GitHub Actions the same suites run on demand: **Actions → e2e → Run workflow** starts IBM MQ and WireMock as service containers.
+
 Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN` (when the service runs with `API_TOKEN`); the responder suite also honors `WIREMOCK_URL` (default `http://localhost:8888`). They clean up after themselves and expect `DEV.QUEUE.1..3`, which the developer image creates out of the box.
 
 ## Roadmap
@@ -376,6 +378,8 @@ Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN
 ## Contributing
 
 Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync, and run both e2e suites against a local queue manager before opening a PR — CI builds the project and runs the unit tests, but has no MQ to talk to.
+
+**Releases.** The version lives in `gradle.properties` and reaches `/health` and the OpenAPI spec through the jar. Push a tag `vX.Y.Z`: the release workflow builds and tests with that version and attaches `mq-workbench.jar` to the GitHub release.
 
 ## Project layout
 

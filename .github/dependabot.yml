@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # версии зависимостей — в gradle/libs.versions.toml
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      javalin:
+        patterns: ["io.javalin*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

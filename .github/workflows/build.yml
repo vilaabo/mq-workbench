@@ -15,8 +15,14 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+      # build запускает unit-тесты: им не нужен ни MQ, ни WireMock
       - run: ./gradlew build shadowJar
       - uses: actions/upload-artifact@v4
         with:
           name: mq-workbench-jar
           path: app/build/libs/mq-workbench.jar
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-report
+          path: app/build/reports/tests/test
