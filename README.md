@@ -400,9 +400,9 @@ python3 e2e/e2e.py
 python3 e2e/responder-e2e.py
 ```
 
-Locally, one command starts IBM MQ and WireMock in containers, builds the service and runs both suites: `./e2e/run.sh` (`DOCKER=podman` for podman, `KEEP=1` to keep the containers). The manual steps it automates are below.
+Locally, one command starts IBM MQ and WireMock in containers, builds the service and runs both suites: `./e2e/run.sh` (`DOCKER=podman` for podman, `KEEP=1` to keep the containers). The manual steps it automates are above.
 
-In GitHub Actions the same suites run on demand: **Actions → e2e → Run workflow** starts IBM MQ and WireMock as service containers.
+In GitHub Actions the same suites run on every pull request and push to `main`, with IBM MQ and WireMock as service containers; **Actions → e2e → Run workflow** repeats them on demand.
 
 Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN` (when the service runs with `API_TOKEN`); the responder suite also honors `WIREMOCK_URL` (default `http://localhost:8888`). They clean up after themselves and expect `DEV.QUEUE.1..3`, which the developer image creates out of the box.
 
@@ -414,7 +414,7 @@ Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN
 
 ## Contributing
 
-Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync, and run both e2e suites against a local queue manager before opening a PR — CI builds the project and runs the unit tests, but has no MQ to talk to.
+Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync. CI builds the project, runs the unit tests, builds and starts the Docker image, and runs both e2e suites against IBM MQ in a container; `./e2e/run.sh` gives the same answer locally, sooner.
 
 **Releases.** The version lives in `gradle.properties` and reaches the health checks and the OpenAPI spec through the jar. Push a tag `vX.Y.Z`: the release workflow builds and tests with that version and attaches `mq-workbench.jar` to the GitHub release, then publishes the image to `ghcr.io`.
 

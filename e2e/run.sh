@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 
 DOCKER=${DOCKER:-docker}
 MQ_IMAGE=${MQ_IMAGE:-icr.io/ibm-messaging/mq:latest}
-WM_IMAGE=${WM_IMAGE:-wiremock/wiremock:latest}
+WM_IMAGE=${WM_IMAGE:-wiremock/wiremock:3.13.2}
 MQ_PORT=${MQ_PORT:-11414}
 WM_PORT=${WM_PORT:-8888}
 API_PORT=${API_PORT:-18080}

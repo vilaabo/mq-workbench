@@ -1,8 +1,11 @@
 name: e2e
 
-# Оба e2e-набора против настоящего IBM MQ и WireMock в контейнерах.
-# Запуск вручную: Actions → e2e → Run workflow (основную сборку не блокирует).
+# Оба e2e-набора против настоящего IBM MQ и WireMock в контейнерах — на каждом PR и push в main,
+# отдельно от сборки. Повторить вручную: Actions → e2e → Run workflow.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -17,7 +20,7 @@ jobs:
           MQ_APP_PASSWORD: passw0rd
         ports: ['11414:1414']
       wiremock:
-        image: wiremock/wiremock:latest
+        image: wiremock/wiremock:3.13.2
         ports: ['8888:8080']
     steps:
       - uses: actions/checkout@v4
