@@ -2,6 +2,7 @@
 """E2E-тесты mq-workbench против IBM MQ (Docker, см. README «Тестирование»).
 
 Запуск: сервис на MQWB_URL (дефолт http://localhost:18080), очереди DEV.QUEUE.1..3 пусты.
+Если сервис запущен с API_TOKEN, передайте тот же токен в MQWB_TOKEN.
 """
 import json
 import os
@@ -11,11 +12,15 @@ import urllib.request
 import urllib.error
 
 BASE = os.environ.get("MQWB_URL", "http://localhost:18080")
+TOKEN = os.environ.get("MQWB_TOKEN")
 PASS, FAIL = [], []
 
 
 def call(method, path, body=None, headers=None, timeout=40):
-    req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers or {})
+    headers = dict(headers or {})
+    if TOKEN:
+        headers["Authorization"] = "Bearer " + TOKEN
+    req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, dict(r.headers), r.read()

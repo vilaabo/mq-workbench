@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""E2E-тесты WireMock-респондера: mq-workbench :18080, WireMock :8888, IBM MQ в Docker."""
+"""E2E-тесты WireMock-респондера: mq-workbench (MQWB_URL, дефолт :18080), WireMock (WIREMOCK_URL,
+дефолт :8888), IBM MQ в Docker. Токен сервиса, если он задан, — в MQWB_TOKEN."""
 import json
+import os
 import time
 import urllib.request
 import urllib.error
 
-MQWB = "http://localhost:18080"
-WM = "http://localhost:8888"
+MQWB = os.environ.get("MQWB_URL", "http://localhost:18080")
+WM = os.environ.get("WIREMOCK_URL", "http://localhost:8888")
+TOKEN = os.environ.get("MQWB_TOKEN")
 PASS, FAIL = [], []
 
 
 def call(base, method, path, body=None, headers=None, timeout=60):
-    req = urllib.request.Request(base + path, data=body, method=method, headers=headers or {})
+    headers = dict(headers or {})
+    if TOKEN and base == MQWB:  # токен — только сервису, не WireMock
+        headers["Authorization"] = "Bearer " + TOKEN
+    req = urllib.request.Request(base + path, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, dict(r.headers), r.read()

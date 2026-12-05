@@ -22,6 +22,7 @@ import io.javalin.openapi.OpenApiRequestBody;
 import io.javalin.openapi.OpenApiResponse;
 import io.javalin.openapi.plugin.OpenApiPlugin;
 import io.javalin.openapi.plugin.swagger.SwaggerPlugin;
+import io.javalin.security.RouteRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -79,9 +80,9 @@ public class MqApi {
         } catch (IllegalArgumentException e) {
             System.err.println(e.getMessage());
             System.err.println("Usage: --host=... --port=... --channel=... --qmgr=... "
-                    + "[--user=... --password=... --api-port=8080 --responders=file.json]");
+                    + "[--user=... --password=... --api-port=8080 --api-token=... --responders=file.json]");
             System.err.println("The same settings are read from MQ_HOST/MQ_PORT/MQ_CHANNEL/MQ_QMGR/MQ_USER/"
-                    + "MQ_PASSWORD/API_PORT/RESPONDERS_FILE and from a .env file in the working directory.");
+                    + "MQ_PASSWORD/API_PORT/API_TOKEN/RESPONDERS_FILE and from a .env file in the working directory.");
             System.exit(2);
             return;
         }
@@ -89,7 +90,32 @@ public class MqApi {
         MqConnectionFactory factory = new MqConnectionFactory(cfg);
         ResponderManager responderManager = new ResponderManager(factory);
         MqApi api = new MqApi(cfg, new MqService(factory), responderManager);
+        ApiSecurity security = new ApiSecurity(cfg.apiToken());
 
+        Javalin app = createApp(api, security);
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            // даём респондерам дослать начатые ответы: сообщение уже забрано из очереди NO_SYNCPOINT-гетом
+            responderManager.stopAll();
+        }, "responders-shutdown"));
+
+        app.start(cfg.apiPort());
+
+        bootstrapResponders(cfg, responderManager);
+
+        log.info("mq-workbench {} — {} at {}:{} (channel {}), API port {}",
+                API_VERSION, cfg.qmgr(), cfg.host(), cfg.port(), cfg.channel(), cfg.apiPort());
+        log.info("  Swagger UI: http://localhost:{}/swagger (spec: /openapi.json)", cfg.apiPort());
+        if (security.tokenRequired()) {
+            log.info("  API token required: Authorization: Bearer <API_TOKEN> (/health and the docs stay open)");
+        } else {
+            log.warn("  NO API TOKEN — anyone who can reach this port can read, put and purge queues. "
+                    + "Set API_TOKEN on any shared host.");
+        }
+    }
+
+    /** Javalin со всеми маршрутами, без запуска: main стартует его на порту из конфига, тесты — на случайном. */
+    static Javalin createApp(MqApi api, ApiSecurity security) {
         Javalin app = Javalin.create(config -> {
             config.showJavalinBanner = false;
             config.useVirtualThreads = true; // RPC блокирует поток до 300 с — Loom делает это дешёвым
@@ -104,28 +130,50 @@ public class MqApi {
                     .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)));
             config.registerPlugin(new OpenApiPlugin(openApi -> openApi
                     .withDocumentationPath("/openapi.json")
-                    .withDefinitionConfiguration((version, definition) -> definition
-                            .withInfo(info -> {
-                                info.setTitle("mq-workbench");
-                                info.setVersion(API_VERSION);
-                                info.setDescription("HTTP workbench for IBM MQ queues: browse, put, get, purge, "
-                                        + "synchronous request-reply and WireMock-backed integration stubs.\n\n"
-                                        + "Message body = HTTP body; MQMD and RFH2 metadata = `X-MQ-*` headers.\n\n"
-                                        + "**No authentication.** Every queue the configured MQ user can reach is "
-                                        + "exposed, including destructive operations. Bind to a trusted network only.");
-                                info.withLicense(license -> {
-                                    license.setName("MIT");
-                                    license.setIdentifier("MIT");
-                                });
-                            })
-                            .withServer(server -> server.setUrl("http://localhost:" + cfg.apiPort())))));
+                    .withRoles(ApiSecurity.Access.PUBLIC)
+                    .withDefinitionConfiguration((version, definition) -> {
+                        definition
+                                .withInfo(info -> {
+                                    info.setTitle("mq-workbench");
+                                    info.setVersion(API_VERSION);
+                                    info.setDescription(OpenApiDocs.description(security.tokenRequired()));
+                                    info.withLicense(license -> {
+                                        license.setName("MIT");
+                                        // identifier появился только в OpenAPI 3.1; спека 3.0.3 допускает url
+                                        license.setUrl("https://opensource.org/licenses/MIT");
+                                    });
+                                })
+                                // относительный адрес: «Try it out» идёт туда же, откуда открыт Swagger UI,
+                                // а не на localhost машины, где открыт браузер
+                                .withServer(server -> {
+                                    server.setUrl("/");
+                                    server.setDescription("This mq-workbench instance");
+                                })
+                                .withDefinitionProcessor(spec -> OpenApiDocs.process(spec, security.tokenRequired()));
+                        if (security.tokenRequired()) {
+                            definition.withSecurity(sec -> sec
+                                    .withBearerAuth(ApiSecurity.SCHEME_NAME)
+                                    .withGlobalSecurity(ApiSecurity.SCHEME_NAME));
+                        }
+                    })));
             config.registerPlugin(new SwaggerPlugin(swagger -> {
                 swagger.setDocumentationPath("/openapi.json");
                 swagger.setUiPath("/swagger");
+                swagger.setRoles(new RouteRole[]{ApiSecurity.Access.PUBLIC});
+                swagger.setTitle("mq-workbench API");
+                swagger.setVersion(OpenApiDocs.SWAGGER_UI_VERSION);
+                // разделы в порядке из спецификации (очереди, респондеры, сервис), а не по алфавиту.
+                // Значение вставляется в JS страницы как есть (дефолт — "'alpha'" с кавычками),
+                // поэтому здесь JS-выражение null, а не пустая строка — та ломает страницу
+                swagger.setTagsSorter("null");
+                // иначе браузер отправляет адрес спецификации внутреннего стенда на validator.swagger.io
+                swagger.setValidatorUrl("none");
             }));
         });
 
-        app.get("/health", api::health);
+        app.beforeMatched(security::check);
+
+        app.get("/health", api::health, ApiSecurity.Access.PUBLIC);
         app.get("/queues/{queue}", api::queueInfo);
         app.get("/queues/{queue}/messages", api::browse);
         app.post("/queues/{queue}/messages", api::put);
@@ -137,6 +185,17 @@ public class MqApi {
         app.get("/responders", api::listResponders);
         app.get("/responders/{name}", api::getResponder);
         app.delete("/responders/{name}", api::deleteResponder);
+
+        app.exception(ApiSecurity.Unauthorized.class, (e, ctx) -> {
+            ctx.status(HttpStatus.UNAUTHORIZED);
+            ctx.header("WWW-Authenticate", "Bearer realm=\"mq-workbench\"");
+            ctx.json(new ErrorResponse("Unauthorized", e.getMessage(), null, null, null));
+        });
+
+        app.exception(ApiSecurity.CrossOriginRejected.class, (e, ctx) -> {
+            ctx.status(HttpStatus.FORBIDDEN);
+            ctx.json(new ErrorResponse("Forbidden", e.getMessage(), null, null, null));
+        });
 
         app.exception(ResponderManager.Conflict.class, (e, ctx) -> {
             ctx.status(HttpStatus.CONFLICT);
@@ -177,19 +236,7 @@ public class MqApi {
             ctx.json(new ErrorResponse("Internal error", e.toString(), null, null, null));
         });
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            // даём респондерам дослать начатые ответы: сообщение уже забрано из очереди NO_SYNCPOINT-гетом
-            responderManager.stopAll();
-        }, "responders-shutdown"));
-
-        app.start(cfg.apiPort());
-
-        bootstrapResponders(cfg, responderManager);
-
-        log.info("mq-workbench {} — {} at {}:{} (channel {}), API port {}",
-                API_VERSION, cfg.qmgr(), cfg.host(), cfg.port(), cfg.channel(), cfg.apiPort());
-        log.info("  Swagger UI: http://localhost:{}/swagger (spec: /openapi.json)", cfg.apiPort());
-        log.info("  no authentication — bind to a trusted network only");
+        return app;
     }
 
     /**
@@ -287,7 +334,7 @@ public class MqApi {
                     + "Message order is whatever MQ delivers — with the default MSGDLVSQ(PRIORITY) "
                     + "higher-priority messages come first, not the order they were put.\n\n"
                     + "Paging: while `moreAvailable` is true, repeat the call with `after=<nextAfter>`.",
-            tags = "messages",
+            tags = "queues",
             pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
                     example = "DEV.QUEUE.1"),
             queryParams = {
@@ -336,7 +383,7 @@ public class MqApi {
                     + "non-usr folders, or `X-MQ-Properties` (a JSON object — preferred for automation, "
                     + "because HTTP header *names* are case-insensitive while MQ property names are not).\n\n"
                     + "The `Location` response header points at the created message.",
-            tags = "messages",
+            tags = "queues",
             pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
                     example = "DEV.QUEUE.1"),
             headers = {
@@ -416,7 +463,7 @@ public class MqApi {
                     + "POST accepts, so copying them reproduces the message. If the properties do not fit the "
                     + "header budget, `X-MQ-Properties-Omitted` says so and the full set is available from the "
                     + "browse endpoint.",
-            tags = "messages",
+            tags = "queues",
             pathParams = {
                     @OpenApiParam(name = "queue", description = "Queue name", required = true, example = "DEV.QUEUE.1"),
                     @OpenApiParam(name = "messageId", description = "MsgId in hex (48 characters)", required = true)
@@ -491,7 +538,7 @@ public class MqApi {
             summary = "Consume one message by MsgId (destructive get)",
             description = "Identical to the GET form, but the message is removed from the queue. "
                     + "The response is the message itself, so nothing is lost.",
-            tags = "messages",
+            tags = "queues",
             pathParams = {
                     @OpenApiParam(name = "queue", description = "Queue name", required = true, example = "DEV.QUEUE.1"),
                     @OpenApiParam(name = "messageId", description = "MsgId in hex (48 characters)", required = true)
@@ -534,7 +581,7 @@ public class MqApi {
                     + "(truncated get with a zero buffer), so clearing tens of thousands of messages takes "
                     + "seconds. The iteration count is bounded by the depth at start; anything produced during "
                     + "the purge is reported in `remaining`.",
-            tags = "messages",
+            tags = "queues",
             pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
                     example = "DEV.QUEUE.1"),
             responses = {
@@ -570,7 +617,7 @@ public class MqApi {
                     + "CorrelId = request CorrelId; it requires `X-MQ-Correlation-Id` and sends the request with "
                     + "MQRO_PASS_CORREL_ID so that report-honoring integrations reply as expected.\n\n"
                     + "On timeout the request is already on the queue — see the 504 response headers.",
-            tags = "rpc",
+            tags = "queues",
             queryParams = {
                     @OpenApiParam(name = "requestQueue", description = "Queue to put the request on",
                             required = true, example = "APP.REQUEST.Q"),

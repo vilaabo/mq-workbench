@@ -33,6 +33,8 @@ dependencies {
     implementation("io.javalin.community.openapi:javalin-openapi-plugin:6.3.0")
     implementation("io.javalin.community.openapi:javalin-swagger-plugin:6.3.0")
     annotationProcessor("io.javalin.community.openapi:openapi-annotation-processor:6.3.0")
+    // плагин тянет Swagger UI 3.x (2021); версия задаётся и в OpenApiDocs.SWAGGER_UI_VERSION — тест сверяет их
+    implementation("org.webjars:swagger-ui:5.36.0")
 
     // This dependency is used by the application.
     implementation(libs.guava)

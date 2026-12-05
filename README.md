@@ -34,7 +34,7 @@ flowchart LR
 ```
 
 > [!WARNING]
-> **There is no authentication.** Anyone who can reach the HTTP port can read, write and **irreversibly purge** every queue the configured MQ user can access. This is a testing tool: bind it to a trusted network, never expose it to the internet, and point it at test queue managers only.
+> **Set `API_TOKEN` on any shared host.** Without it, anyone who can reach the HTTP port can read, write and **irreversibly purge** every queue the configured MQ user can access. Even with a token, every token holder has that power: this is a testing tool — never expose it to the internet, and point it at test queue managers only.
 
 ## Features
 
@@ -47,6 +47,7 @@ flowchart LR
 - Stateless: a fresh MQ connection per request — network drops and queue manager restarts never require a service restart
 - MQ errors mapped to honest HTTP statuses with symbolic reason names (`MQRC_UNKNOWN_OBJECT_NAME` → 404)
 - **Swagger UI** at `/swagger`, OpenAPI 3.0 spec at `/openapi.json`
+- Optional **API token** for shared stands, with an **Authorize** button in Swagger UI
 
 ## Quick start
 
@@ -91,11 +92,25 @@ Sources in priority order: CLI arguments → environment variables → a `.env` 
 | `--user` | `MQ_USER` | no | — | MQ user; setting it enables MQCSP authentication |
 | `--password` | `MQ_PASSWORD` | no | — | MQ password |
 | `--api-port` | `API_PORT` | no | `8080` | Port the HTTP API listens on |
+| `--api-token` | `API_TOKEN` | no | — | Access token for the HTTP API; see [Authentication](#authentication) |
 | `--responders` | `RESPONDERS_FILE` | no | — | JSON file with responders to start automatically |
+
+Prefer environment variables or `.env` for `MQ_PASSWORD` and `API_TOKEN`: command-line arguments are visible to every user of the host in `ps`. Values in `.env` may be quoted (`API_TOKEN="..."`).
+
+### Authentication
+
+With `API_TOKEN` set, every call except `GET /health`, `/swagger` and `/openapi.json` needs the header `Authorization: Bearer <API_TOKEN>`; otherwise the answer is `401`. In Swagger UI press **Authorize**, paste the token, and "Try it out" sends it with every call.
+
+```bash
+export API_TOKEN=$(openssl rand -hex 32)   # share it with the team
+curl -H "Authorization: Bearer $API_TOKEN" http://stand:8080/responders
+```
+
+Without a token the API is open to anyone who can reach the port — fine on a laptop, not on a shared stand. In that mode the service still rejects state-changing requests (`POST`, `DELETE`) that a browser sends from another site (`403`), so a web page you happen to visit cannot put messages or start a responder that forwards your queues elsewhere. curl, Postman and test code send no `Origin` header and are not affected.
 
 ## API
 
-Interactive docs: **`/swagger`** — generated from annotations at build time, so it cannot drift from the code. Machine-readable spec: `/openapi.json`.
+Interactive docs: **`/swagger`** — generated from annotations at build time, so it cannot drift from the code. Operations are grouped by the two jobs the service does: **queues** (manual work with queues and messages, request-reply) and **responders** (WireMock-backed listeners). Machine-readable spec: `/openapi.json`.
 
 ### GET /health
 
@@ -270,13 +285,15 @@ All errors are JSON: `{"error","details","mqCompletionCode","mqReasonCode","caus
 | 2043/2045/2068 wrong object type (remote or alias queue), 2142 malformed header | 400 |
 | 2013/2026/2027/2029/2047/2050/2110/2111 invalid MQMD field in an `X-MQ-*` header | 400 |
 | Invalid parameter or header value (validated before MQ) | 400 |
+| Missing or invalid API token (`API_TOKEN` set) | 401 |
+| State-changing request from another site's page (no `API_TOKEN`) | 403 |
 | 2009/2058/2059/2537/2538/2540 connection, channel or queue manager problems | 502 |
 | RPC timeout | 504 |
 | Any other MQ reason code | 500 |
 
 ## Limitations
 
-- **No authentication or TLS on the HTTP side** — see the warning above. MQ-side TLS is not configured either; only plain TCP with optional MQCSP user/password.
+- **One shared API token, no TLS on the HTTP side.** There are no per-user tokens or permissions; put a TLS-terminating proxy in front if the token crosses an untrusted network. MQ-side TLS is not configured either; only plain TCP with optional MQCSP user/password.
 - **One queue manager per process.** Point separate instances at separate stands.
 - Responders are held in memory; use the responders file to survive a restart.
 - Messages are read and replied outside syncpoint. If the service dies between reading a request and sending the reply, that message is lost — acceptable for a test tool, not for production traffic.
@@ -285,7 +302,9 @@ All errors are JSON: `{"error","details","mqCompletionCode","mqReasonCode","caus
 
 ## Testing
 
-Two suites run against a real IBM MQ (and WireMock for responders) — 73 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle and statistics.
+Unit tests need no queue manager and run with the build: `./gradlew test`. They cover configuration, access control and the HTTP layer as a whole — routes, the OpenAPI spec and Swagger UI.
+
+Two end-to-end suites run against a real IBM MQ (and WireMock for responders) — 73 checks total: put/browse/get/consume/purge, RFH2 properties and folder replay, paging, RPC round-trip and timeout, binary bodies, UTF-8/UTF-16, input validation, error codes, responder lifecycle and statistics.
 
 ```bash
 # 1. IBM MQ Advanced for Developers (add --platform linux/amd64 on Apple Silicon)
@@ -304,7 +323,7 @@ python3 e2e/e2e.py
 python3 e2e/responder-e2e.py
 ```
 
-Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and clean up after themselves. They expect `DEV.QUEUE.1..3`, which the developer image creates out of the box.
+Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN` (when the service runs with `API_TOKEN`); the responder suite also honors `WIREMOCK_URL` (default `http://localhost:8888`). They clean up after themselves and expect `DEV.QUEUE.1..3`, which the developer image creates out of the box.
 
 ## Roadmap
 
@@ -315,13 +334,15 @@ Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and clean up af
 
 ## Contributing
 
-Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync, and run both e2e suites against a local queue manager before opening a PR — CI only compiles the project, it has no MQ to talk to.
+Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync, and run both e2e suites against a local queue manager before opening a PR — CI builds the project and runs the unit tests, but has no MQ to talk to.
 
 ## Project layout
 
 ```
 app/src/main/java/me/waldemar/
 ├── MqApi.java               HTTP layer: routes, X-MQ-* headers, OpenAPI, error mapping
+├── ApiSecurity.java         access control: API token, cross-site request protection
+├── OpenApiDocs.java         OpenAPI post-processing: sections, security, Swagger UI version
 ├── MqService.java           queue operations: browse/get/put/purge/rpc/queueInfo
 ├── Messages.java            MQMessage codec: MQMD, RFH2/MQDLH chains, CCSID handling
 ├── MqConnectionFactory.java per-request connections (+ MQCSP authentication)
@@ -333,6 +354,7 @@ app/src/main/java/me/waldemar/
 ├── ResponderConfig.java     responder configuration and validation
 ├── ResponderManager.java    responder registry
 └── ResponderStatus.java     responder configuration + live statistics
+app/src/test/java/me/waldemar/   unit tests, no MQ needed
 e2e/
 ├── e2e.py                   core API suite (55 checks)
 └── responder-e2e.py         responder suite (18 checks)
