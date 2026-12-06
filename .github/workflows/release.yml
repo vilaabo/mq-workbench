@@ -19,7 +19,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: Build and test (version from the tag)
         run: ./gradlew build shadowJar -Pversion="${GITHUB_REF_NAME#v}"
       - name: Attach the jar to the GitHub release
