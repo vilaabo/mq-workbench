@@ -1,4 +1,4 @@
-package me.waldemar;
+package me.waldemar.mqworkbench.mq;
 
 import com.ibm.mq.MQException;
 import com.ibm.mq.MQGetMessageOptions;
@@ -11,14 +11,24 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Операции над очередями. Каждая операция выполняется на собственном соединении (см. MqConnectionFactory). */
+/**
+ * Операции над сообщениями: browse, get, next, put, purge, request-reply. Каждая — на собственном соединении
+ * (см. MqConnectionFactory). Очереди как объекты (список, атрибуты) — в {@link QueueDirectory}.
+ */
 public class MqService {
 
-    /** Тела в browse-списке обрезаются до этого размера, чтобы глубокая очередь не съела память. */
-    static final int BROWSE_BODY_CAP = 256 * 1024;
+    /**
+     * Сколько байт сообщения читает browse. Список отдаёт только превью (2000 символов) и свойства —
+     * тянуть ради них мегабайты по сети незачем; полное тело отдаёт чтение одного сообщения.
+     * С запасом на RFH2 перед телом и на 4 байта на символ.
+     */
+    static final int BROWSE_BODY_CAP = 32 * 1024;
 
-    /** Суммарный бюджет тел одного browse: дальше отдаём moreAvailable=true, а не копим гигабайты в куче. */
-    static final long BROWSE_TOTAL_CAP = 64L * 1024 * 1024;
+    /** Суммарный бюджет одного browse: дальше отдаём moreAvailable=true, а не копим память. */
+    static final long BROWSE_TOTAL_CAP = 16L * 1024 * 1024;
+
+    /** Сколько сообщений максимум забирает purge через алиас, где глубина заранее неизвестна. */
+    static final int PURGE_BOUND_WITHOUT_DEPTH = 100_000;
 
     private final MqConnectionFactory mq;
 
@@ -26,7 +36,8 @@ public class MqService {
         this.mq = mq;
     }
 
-    public record BrowseResult(int depth, List<StoredMessage> messages, boolean moreAvailable) {}
+    /** depth == null — очередь открыта через алиас, у которого глубины нет. */
+    public record BrowseResult(Integer depth, List<StoredMessage> messages, boolean moreAvailable) {}
     /** Сообщение, на которое просили спозиционировать курсор (after), в очереди не найдено. */
     public static class CursorNotFound extends RuntimeException {
         CursorNotFound(String message) {
@@ -34,33 +45,14 @@ public class MqService {
         }
     }
     public record PutResult(byte[] messageId, byte[] correlationId) {}
-    public record PurgeResult(int purged, int remaining) {}
-    public record QueueInfo(int depth, int maxDepth, int maxMessageLength,
-                            int openInputCount, int openOutputCount,
-                            boolean getInhibited, boolean putInhibited) {}
+    /** remaining == null — очистка через алиас, глубина неизвестна. */
+    public record PurgeResult(int purged, Integer remaining) {}
     /** reply == null означает таймаут ожидания ответа. */
     public record RpcResult(byte[] requestMessageId, byte[] correlationUsed, StoredMessage reply) {}
 
+    /** Обращение к брокеру: соединение из пула могло бы «ответить» и без него, а /health/ready должен знать правду. */
     public void ping() throws MQException, IOException {
-        mq.withQueueManager(qMgr -> Boolean.TRUE);
-    }
-
-    public QueueInfo queueInfo(String queueName) throws MQException, IOException {
-        return mq.withQueueManager(qMgr -> {
-            MQQueue q = qMgr.accessQueue(queueName, MQConstants.MQOO_INQUIRE | MQConstants.MQOO_FAIL_IF_QUIESCING);
-            try {
-                return new QueueInfo(
-                        q.getCurrentDepth(),
-                        q.getMaximumDepth(),
-                        q.getMaximumMessageLength(),
-                        q.getOpenInputCount(),
-                        q.getOpenOutputCount(),
-                        q.getInhibitGet() == MQConstants.MQQA_GET_INHIBITED,
-                        q.getInhibitPut() == MQConstants.MQQA_PUT_INHIBITED);
-            } finally {
-                closeQuietly(q);
-            }
-        });
+        mq.withQueueManager(qMgr -> qMgr.getCommandLevel());
     }
 
     /**
@@ -68,12 +60,13 @@ public class MqService {
      * after != null — продолжить обход после сообщения с этим MsgId (постраничность): курсор
      * ставится на него по MQMO_MATCH_MSG_ID, само оно в выдачу не попадает.
      */
-    public BrowseResult browse(String queueName, int limit, byte[] after) throws MQException, IOException {
+    public BrowseResult browse(String queueName, int limit, byte[] after, byte[] correlationId)
+            throws MQException, IOException {
         return mq.withQueueManager(qMgr -> {
             MQQueue q = qMgr.accessQueue(queueName,
                     MQConstants.MQOO_BROWSE | MQConstants.MQOO_INQUIRE | MQConstants.MQOO_FAIL_IF_QUIESCING);
             try {
-                int depth = q.getCurrentDepth();
+                Integer depth = depthOrNull(q);
                 List<StoredMessage> messages = new ArrayList<>();
                 boolean first = true;
                 boolean exhausted = false;
@@ -109,6 +102,13 @@ public class MqService {
                             | MQConstants.MQGMO_FAIL_IF_QUIESCING;
                     first = false;
                     MQMessage msg = new MQMessage();
+                    if (correlationId != null) {
+                        // фильтр делает сам менеджер очередей — по сети идут только подходящие сообщения
+                        gmo.matchOptions = MQConstants.MQMO_MATCH_CORREL_ID;
+                        msg.correlationId = correlationId;
+                    } else {
+                        gmo.matchOptions = MQConstants.MQMO_NONE;
+                    }
                     boolean truncated = false;
                     try {
                         q.get(msg, gmo, BROWSE_BODY_CAP);
@@ -136,9 +136,13 @@ public class MqService {
         });
     }
 
-    /** Одно сообщение по MsgId: browse (destructive=false) или destructive get (destructive=true). */
-    public StoredMessage getByMessageId(String queueName, byte[] messageId, boolean destructive)
-            throws MQException, IOException {
+    /**
+     * Одно сообщение: с этим MsgId или первое в очереди (messageId == null), при заданном correlationId —
+     * только с ним. Ждёт до waitSeconds. destructive=false — browse, true — сообщение забирается.
+     * Ничего не нашлось — MQException с MQRC_NO_MSG_AVAILABLE.
+     */
+    public StoredMessage get(String queueName, byte[] messageId, byte[] correlationId, int waitSeconds,
+                             boolean destructive) throws MQException, IOException {
         return mq.withQueueManager(qMgr -> {
             int openOptions = (destructive ? MQConstants.MQOO_INPUT_AS_Q_DEF : MQConstants.MQOO_BROWSE)
                     | MQConstants.MQOO_FAIL_IF_QUIESCING;
@@ -146,13 +150,21 @@ public class MqService {
             try {
                 MQGetMessageOptions gmo = new MQGetMessageOptions();
                 gmo.options = (destructive ? 0 : MQConstants.MQGMO_BROWSE_FIRST)
-                        | MQConstants.MQGMO_NO_WAIT
+                        | (waitSeconds > 0 ? MQConstants.MQGMO_WAIT : MQConstants.MQGMO_NO_WAIT)
                         | MQConstants.MQGMO_NO_SYNCPOINT
                         | MQConstants.MQGMO_PROPERTIES_FORCE_MQRFH2
                         | MQConstants.MQGMO_FAIL_IF_QUIESCING;
-                gmo.matchOptions = MQConstants.MQMO_MATCH_MSG_ID;
+                gmo.waitInterval = waitSeconds * 1000;
+                gmo.matchOptions = MQConstants.MQMO_NONE;
                 MQMessage msg = new MQMessage();
-                msg.messageId = messageId;
+                if (messageId != null) {
+                    gmo.matchOptions |= MQConstants.MQMO_MATCH_MSG_ID;
+                    msg.messageId = messageId;
+                }
+                if (correlationId != null) {
+                    gmo.matchOptions |= MQConstants.MQMO_MATCH_CORREL_ID;
+                    msg.correlationId = correlationId;
+                }
                 q.get(msg, gmo);
                 return Messages.parse(msg, false);
             } finally {
@@ -185,14 +197,16 @@ public class MqService {
             MQQueue q = qMgr.accessQueue(queueName,
                     MQConstants.MQOO_INPUT_AS_Q_DEF | MQConstants.MQOO_INQUIRE | MQConstants.MQOO_FAIL_IF_QUIESCING);
             try {
-                int depth = q.getCurrentDepth();
+                Integer depth = depthOrNull(q);
+                // через алиас глубина неизвестна — чистим до опустошения, но не бесконечно при живом продюсере
+                int bound = depth != null ? depth : PURGE_BOUND_WITHOUT_DEPTH;
                 MQGetMessageOptions gmo = new MQGetMessageOptions();
                 gmo.options = MQConstants.MQGMO_NO_WAIT
                         | MQConstants.MQGMO_NO_SYNCPOINT
                         | MQConstants.MQGMO_ACCEPT_TRUNCATED_MSG
                         | MQConstants.MQGMO_FAIL_IF_QUIESCING;
                 int purged = 0;
-                for (int i = 0; i < depth; i++) {
+                for (int i = 0; i < bound; i++) {
                     MQMessage msg = new MQMessage();
                     try {
                         q.get(msg, gmo, 0);
@@ -207,7 +221,7 @@ public class MqService {
                         }
                     }
                 }
-                return new PurgeResult(purged, q.getCurrentDepth());
+                return new PurgeResult(purged, depthOrNull(q));
             } finally {
                 closeQuietly(q);
             }
@@ -227,20 +241,21 @@ public class MqService {
             if (correlateByCorrelId) {
                 request.report |= MQConstants.MQRO_PASS_CORREL_ID;
             }
-            MQQueue rq = qMgr.accessQueue(requestQueue, MQConstants.MQOO_OUTPUT | MQConstants.MQOO_FAIL_IF_QUIESCING);
-            try {
-                MQPutMessageOptions pmo = new MQPutMessageOptions();
-                pmo.options = MQConstants.MQPMO_NO_SYNCPOINT | MQConstants.MQPMO_FAIL_IF_QUIESCING;
-                rq.put(request, pmo);
-            } finally {
-                closeQuietly(rq);
-            }
-
-            byte[] match = correlateByCorrelId ? request.correlationId : request.messageId;
-
+            // очередь ответов открывается ДО отправки запроса: опечатка в её имени или нехватка прав
+            // дают ошибку, пока запрос ещё не ушёл в интеграцию, а не осиротевший запрос
             MQQueue replyQ = qMgr.accessQueue(replyQueue,
                     MQConstants.MQOO_INPUT_AS_Q_DEF | MQConstants.MQOO_FAIL_IF_QUIESCING);
             try {
+                MQQueue rq = qMgr.accessQueue(requestQueue, MQConstants.MQOO_OUTPUT | MQConstants.MQOO_FAIL_IF_QUIESCING);
+                try {
+                    MQPutMessageOptions pmo = new MQPutMessageOptions();
+                    pmo.options = MQConstants.MQPMO_NO_SYNCPOINT | MQConstants.MQPMO_FAIL_IF_QUIESCING;
+                    rq.put(request, pmo);
+                } finally {
+                    closeQuietly(rq);
+                }
+
+                byte[] match = correlateByCorrelId ? request.correlationId : request.messageId;
                 MQGetMessageOptions gmo = new MQGetMessageOptions();
                 gmo.options = MQConstants.MQGMO_WAIT
                         | MQConstants.MQGMO_NO_SYNCPOINT
@@ -265,7 +280,17 @@ public class MqService {
         });
     }
 
-    private static void closeQuietly(MQQueue q) {
+    /** Текущая глубина; null, если очередь открыта через алиас — у алиаса этого атрибута нет. */
+    private static Integer depthOrNull(MQQueue q) throws MQException {
+        try {
+            return q.getCurrentDepth();
+        } catch (MQException e) {
+            if (e.reasonCode == MQConstants.MQRC_SELECTOR_NOT_FOR_TYPE) return null;
+            throw e;
+        }
+    }
+
+    static void closeQuietly(MQQueue q) {
         try {
             q.close();
         } catch (MQException ignored) {

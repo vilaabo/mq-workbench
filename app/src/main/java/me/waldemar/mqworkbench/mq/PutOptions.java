@@ -1,4 +1,4 @@
-package me.waldemar;
+package me.waldemar.mqworkbench.mq;
 
 import java.util.Map;
 

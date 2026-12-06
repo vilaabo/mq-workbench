@@ -1,0 +1,23 @@
+# mq-workbench on a stand; the queue manager and WireMock are existing instances.
+#   cp .env.example .env    # MQ connection and API_TOKEN
+#   docker compose up -d --build
+# Swagger UI: http://<host>:8080/swagger
+services:
+  mq-workbench:
+    build: .
+    image: mq-workbench:local
+    env_file: .env
+    environment:
+      # fixed inside the container; change the published port with MQWB_PORT instead
+      API_PORT: "8080"
+      RESPONDERS_FILE: /data/responders.json
+    ports:
+      - "${MQWB_PORT:-8080}:8080"
+    volumes:
+      - responders:/data
+    # on stop, responders return the message in progress to the queue; that can take a few seconds
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  responders:

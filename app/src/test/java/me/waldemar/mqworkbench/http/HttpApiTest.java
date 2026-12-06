@@ -1,0 +1,372 @@
+package me.waldemar.mqworkbench.http;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.javalin.Javalin;
+import me.waldemar.mqworkbench.config.AppConfig;
+import me.waldemar.mqworkbench.config.BuildInfo;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
+import me.waldemar.mqworkbench.mq.MqService;
+import me.waldemar.mqworkbench.mq.QueueDirectory;
+import me.waldemar.mqworkbench.responder.ResponderManager;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * HTTP-слой целиком, без брокера: MQ указывает на закрытый порт, поэтому проверяется всё, что
+ * решается до обращения к MQ, — доступ, маршруты, спецификация, Swagger UI.
+ */
+class HttpApiTest {
+
+    private static final String TOKEN = "test-token-123";
+    private static final HttpClient HTTP = HttpClient.newHttpClient();
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    static Javalin start(String token) {
+        AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, token);
+        MqConnectionFactory factory = new MqConnectionFactory(cfg);
+        return new HttpApp(cfg, new MqService(factory), new QueueDirectory(factory), new ResponderManager(factory, null))
+                .javalin().start(0);
+    }
+
+    static HttpResponse<String> send(Javalin app, String method, String path, String body, String... headers)
+            throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://localhost:" + app.port() + path))
+                .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                        : HttpRequest.BodyPublishers.ofString(body));
+        if (headers.length > 0) b.headers(headers);
+        return HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    static JsonNode spec(Javalin app) throws Exception {
+        HttpResponse<String> r = send(app, "GET", "/openapi.json", null);
+        assertEquals(200, r.statusCode(), r.body());
+        return JSON.readTree(r.body());
+    }
+
+    @Nested
+    @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+    class WithToken {
+
+        Javalin app;
+
+        @BeforeAll
+        void start() {
+            app = HttpApiTest.start(TOKEN);
+        }
+
+        @AfterAll
+        void stop() {
+            app.stop();
+        }
+
+        @Test
+        void protectedEndpointNeedsToken() throws Exception {
+            HttpResponse<String> none = send(app, "GET", "/responders", null);
+            assertEquals(401, none.statusCode());
+            assertTrue(none.headers().firstValue("WWW-Authenticate").orElse("").startsWith("Bearer"));
+            assertEquals("Unauthorized", JSON.readTree(none.body()).get("error").asText());
+
+            assertEquals(401, send(app, "GET", "/responders", null, "Authorization", "Bearer nope").statusCode());
+
+            HttpResponse<String> ok = send(app, "GET", "/responders", null, "Authorization", "Bearer " + TOKEN);
+            assertEquals(200, ok.statusCode(), ok.body());
+            assertEquals("[ ]", ok.body().trim());
+        }
+
+        @Test
+        void everyDocumentedOperationIsProtectedUnlessPublic() throws Exception {
+            JsonNode paths = spec(app).get("paths");
+            List<String> checked = new ArrayList<>();
+            for (Iterator<Map.Entry<String, JsonNode>> it = paths.fields(); it.hasNext(); ) {
+                Map.Entry<String, JsonNode> p = it.next();
+                String concrete = p.getKey().replaceAll("\\{[^}]+}", "X");
+                for (Iterator<String> m = p.getValue().fieldNames(); m.hasNext(); ) {
+                    String method = m.next().toUpperCase();
+                    int status = send(app, method, concrete, method.equals("GET") ? null : "{}").statusCode();
+                    if (OpenApiDocs.PUBLIC_PATHS.contains(p.getKey())) {
+                        assertNotEquals(401, status, method + " " + p.getKey() + " must be public");
+                    } else {
+                        assertEquals(401, status, method + " " + p.getKey() + " must require the token");
+                    }
+                    checked.add(method + " " + p.getKey());
+                }
+            }
+            assertTrue(checked.size() >= 12, "all operations are documented: " + checked);
+        }
+
+        @Test
+        void docsAndHealthAreOpen() throws Exception {
+            HttpResponse<String> ui = send(app, "GET", "/swagger", null);
+            assertEquals(200, ui.statusCode());
+            String bundle = "/webjars/swagger-ui/" + OpenApiDocs.SWAGGER_UI_VERSION + "/swagger-ui-bundle.js";
+            assertTrue(ui.body().contains(bundle), "Swagger UI page references " + bundle);
+            // настройки плагина попадают в JS страницы без экранирования — пустое значение ломает скрипт
+            assertTrue(ui.body().contains("tagsSorter: null,"), "tags keep the spec order");
+            assertTrue(ui.body().contains("validatorUrl: \"none\""), "no calls to validator.swagger.io");
+            assertTrue(!ui.body().matches("(?s).*:\\s*,.*"), "no empty values in the Swagger UI config script");
+            assertEquals(200, send(app, "GET", bundle, null).statusCode(),
+                    "webjar version in build.gradle.kts matches OpenApiDocs.SWAGGER_UI_VERSION");
+
+            // MQ недоступен: сервис жив (liveness 200 — перезапуск не поможет), но не готов (502), и не 401
+            HttpResponse<String> live = send(app, "GET", "/health/live", null);
+            assertEquals(200, live.statusCode());
+            assertEquals(BuildInfo.VERSION, JSON.readTree(live.body()).get("version").asText());
+            assertEquals(502, send(app, "GET", "/health/ready", null).statusCode());
+            assertEquals(502, send(app, "GET", "/health", null).statusCode(), "deprecated alias of /health/ready");
+        }
+
+        @Test
+        void versionComesFromTheBuild() throws Exception {
+            String version = spec(app).at("/info/version").asText();
+            assertTrue(version.matches("\\d+\\.\\d+\\.\\d+.*"), "version from gradle.properties, got " + version);
+            assertEquals(BuildInfo.VERSION, version);
+        }
+
+        @Test
+        void specAdvertisesBearerAuth() throws Exception {
+            JsonNode spec = spec(app);
+            assertEquals("http", spec.at("/components/securitySchemes/bearerAuth/type").asText());
+            assertEquals("bearer", spec.at("/components/securitySchemes/bearerAuth/scheme").asText());
+            assertEquals("/", spec.at("/servers/0/url").asText());
+
+            for (String path : OpenApiDocs.PUBLIC_PATHS) {
+                JsonNode op = spec.at("/paths/" + path.replace("/", "~1") + "/get");
+                assertTrue(op.isObject(), path + " is documented");
+                assertEquals(0, op.get("security").size(), path + " is open");
+            }
+            JsonNode put = spec.at("/paths/~1queues~1{queue}~1messages/post");
+            assertTrue(put.at("/security/0").has("bearerAuth"), put.get("security").toString());
+            assertEquals("#/components/schemas/ErrorResponse",
+                    put.at("/responses/401/content/application~1json/schema/$ref").asText());
+        }
+
+        @Test
+        void specIsOpenApi31WithUsableExamples() throws Exception {
+            JsonNode spec = spec(app);
+            assertTrue(spec.get("openapi").asText().startsWith("3.1"), spec.get("openapi").asText());
+            assertEquals("MIT", spec.at("/info/license/name").asText());
+            // JSON-примеры — объекты, а не строки с экранированным JSON (их ловит линтер и путает Postman)
+            assertTrue(spec.at("/paths/~1queues~1{queue}~1messages/post/requestBody/content/application~1json/example")
+                    .isObject());
+            assertTrue(spec.at("/paths/~1responders/post/requestBody/content/application~1json/example").isObject());
+            assertTrue(spec.at("/paths/~1rpc/post/requestBody/content/application~1json/example").isObject());
+
+            // примеры integer-параметров и полей — числа, а не строки "200" (иначе пример не соответствует схеме)
+            List<String> stringly = new ArrayList<>();
+            spec.get("paths").forEach(path -> path.forEach(op -> op.path("parameters").forEach(p -> {
+                if (p.at("/schema/type").asText().equals("integer") && p.has("example") && !p.get("example").isNumber()) {
+                    stringly.add(op.get("operationId").asText() + " " + p.get("name").asText());
+                }
+            })));
+            spec.at("/components/schemas").fields().forEachRemaining(schema ->
+                    schema.getValue().path("properties").fields().forEachRemaining(prop -> {
+                        JsonNode v = prop.getValue();
+                        if (v.path("type").asText().equals("integer") && v.has("example") && !v.get("example").isNumber()) {
+                            stringly.add(schema.getKey() + "." + prop.getKey());
+                        }
+                    }));
+            assertTrue(stringly.isEmpty(), "integer examples written as strings: " + stringly);
+            JsonNode limitExample = findParam(spec, "/paths/~1queues~1{queue}~1messages/get", "limit").get("example");
+            assertTrue(limitExample.isNumber() && limitExample.asInt() == 200, String.valueOf(limitExample));
+        }
+
+        private static JsonNode findParam(JsonNode spec, String operation, String name) {
+            for (JsonNode p : spec.at(operation + "/parameters")) {
+                if (p.path("name").asText().equals(name)) return p;
+            }
+            throw new AssertionError(name + " not documented at " + operation);
+        }
+
+        @Test
+        void operationsAreDocumentedConsistently() throws Exception {
+            JsonNode spec = spec(app);
+            List<String> ids = new ArrayList<>();
+            spec.get("paths").forEach(p -> p.forEach(op -> ids.add(op.get("operationId").asText())));
+            assertEquals(18, ids.size(), "operations: " + ids);
+
+            // /rpc кладёт сообщение «в точности как POST» — значит, и принимает те же заголовки
+            List<String> putHeaders = headerParams(spec.at("/paths/~1queues~1{queue}~1messages/post"));
+            List<String> rpcHeaders = headerParams(spec.at("/paths/~1rpc/post"));
+            assertTrue(putHeaders.size() >= 13, "put headers documented: " + putHeaders);
+            assertTrue(rpcHeaders.containsAll(putHeaders), "rpc lacks " + putHeaders + " vs " + rpcHeaders);
+
+            // каждая операция, отдающая сообщение, описывает его заголовки
+            for (String pointer : List.of("/paths/~1queues~1{queue}~1messages~1{messageId}/get",
+                    "/paths/~1queues~1{queue}~1messages~1{messageId}/delete", "/paths/~1rpc/post")) {
+                JsonNode headers = spec.at(pointer + "/responses/200/headers");
+                assertTrue(headers.has("X-MQ-Properties") && headers.has("X-MQ-Correlation-Id"), pointer);
+            }
+
+            // любая операция с MQ может получить 403/500/502 — и об этом сказано
+            spec.get("paths").fields().forEachRemaining(p -> p.getValue().forEach(op -> {
+                String tag = op.at("/tags/0").asText();
+                if ((tag.equals("queues") || tag.equals("service")) && !OpenApiDocs.WITHOUT_MQ.contains(p.getKey())) {
+                    for (String code : List.of("403", "500", "502")) {
+                        assertTrue(op.at("/responses").has(code), op.get("operationId") + " lacks " + code);
+                    }
+                }
+                assertTrue(!op.path("description").asText().isBlank(), op.get("operationId") + " has no description");
+            }));
+
+            assertTrue(spec.at("/paths/~1responders/post/deprecated").asBoolean(), "POST /responders is deprecated");
+            assertTrue(spec.at("/paths/~1health/get/deprecated").asBoolean(), "GET /health is deprecated");
+            // liveness не ходит в MQ — и не обещает ошибок MQ
+            assertTrue(spec.at("/paths/~1health~1live/get/responses/502").isMissingNode());
+            assertTrue(spec.at("/components/schemas/Queue").isObject(), "one Queue schema for list and single");
+        }
+
+        private static List<String> headerParams(JsonNode operation) {
+            List<String> names = new ArrayList<>();
+            operation.path("parameters").forEach(p -> {
+                if (p.path("in").asText().equals("header")) names.add(p.get("name").asText());
+            });
+            return names;
+        }
+
+        @Test
+        void tagsFollowTheTwoUseCases() throws Exception {
+            JsonNode spec = spec(app);
+            List<String> tags = new ArrayList<>();
+            spec.get("tags").forEach(t -> tags.add(t.get("name").asText()));
+            assertEquals(List.of("queues", "responders", "service"), tags);
+            spec.get("paths").forEach(p -> p.forEach(op -> {
+                String tag = op.at("/tags/0").asText();
+                assertTrue(tags.contains(tag), "operation " + op.get("operationId") + " has a declared tag");
+            }));
+        }
+    }
+
+    @Nested
+    @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+    class WithoutToken {
+
+        Javalin app;
+
+        @BeforeAll
+        void start() {
+            app = HttpApiTest.start(null);
+        }
+
+        @AfterAll
+        void stop() {
+            app.stop();
+        }
+
+        @Test
+        void crossSiteBrowserCannotCreateResponder() throws Exception {
+            // fetch(..., {mode: 'no-cors'}) со стороннего сайта: text/plain, без preflight
+            HttpResponse<String> r = send(app, "POST", "/responders",
+                    "{\"name\":\"x\",\"requestQueue\":\"Q\",\"wiremockUrl\":\"http://evil.example\"}",
+                    "Content-Type", "text/plain", "Origin", "https://evil.example", "Sec-Fetch-Site", "cross-site");
+            assertEquals(403, r.statusCode(), r.body());
+            assertEquals("[ ]", send(app, "GET", "/responders", null).body().trim());
+        }
+
+        @Test
+        void sameOriginAndNonBrowserClientsWork() throws Exception {
+            String origin = "http://localhost:" + app.port();
+            // неполный конфиг: до создания респондера не доходит, но и 403 не получает
+            assertEquals(400, send(app, "POST", "/responders", "{}",
+                    "Content-Type", "application/json", "Origin", origin, "Sec-Fetch-Site", "same-origin")
+                    .statusCode());
+            assertEquals(400, send(app, "POST", "/responders", "{}", "Content-Type", "application/json")
+                    .statusCode());
+        }
+
+        @Test
+        void responderLifecycleOverHttp() throws Exception {
+            String cfg = "{\"requestQueue\":\"APP.REQ\",\"replyQueue\":\"APP.REPLY\","
+                    + "\"wiremockUrl\":\"http://wiremock:8080\"}";
+            String json = "application/json";
+
+            // MQ недоступен — проверка очереди не мешает созданию
+            HttpResponse<String> created = send(app, "PUT", "/responders/http-demo", cfg, "Content-Type", json);
+            assertEquals(201, created.statusCode(), created.body());
+            assertEquals("/responders/http-demo", created.headers().firstValue("Location").orElse(null));
+            String startedAt = JSON.readTree(created.body()).get("startedAt").asText();
+
+            // GET-вывод отправляется обратно как есть и ничего не перезапускает
+            String current = send(app, "GET", "/responders/http-demo", null).body();
+            HttpResponse<String> same = send(app, "PUT", "/responders/http-demo", current, "Content-Type", json);
+            assertEquals(200, same.statusCode(), same.body());
+            assertEquals(startedAt, JSON.readTree(same.body()).get("startedAt").asText());
+
+            assertEquals(400, send(app, "PUT", "/responders/http-demo",
+                    "{\"name\":\"other\",\"requestQueue\":\"Q\",\"wiremockUrl\":\"http://w\"}",
+                    "Content-Type", json).statusCode());
+
+            HttpResponse<String> journal = send(app, "GET", "/responders/http-demo/journal?limit=10", null);
+            assertEquals(200, journal.statusCode());
+            assertEquals("[ ]", journal.body().trim());
+            assertEquals(400, send(app, "GET", "/responders/http-demo/journal?limit=0", null).statusCode());
+
+            assertEquals(200, send(app, "POST", "/responders/http-demo/reset", null).statusCode());
+
+            HttpResponse<String> deleted = send(app, "DELETE", "/responders/http-demo", null);
+            assertEquals(200, deleted.statusCode(), deleted.body());
+            assertEquals("STOPPED", JSON.readTree(deleted.body()).get("state").asText());
+            assertEquals(404, send(app, "GET", "/responders/http-demo/journal", null).statusCode());
+            assertEquals(404, send(app, "POST", "/responders/http-demo/reset", null).statusCode());
+        }
+
+        @Test
+        void nextIsASpecialMessageId() throws Exception {
+            // «next» не hex, но это не ошибка разбора MsgId (400): запрос идёт в MQ (здесь недоступен — 502)
+            assertEquals(502, send(app, "GET", "/queues/DEV.QUEUE.1/messages/next", null).statusCode());
+            assertEquals(502, send(app, "DELETE", "/queues/DEV.QUEUE.1/messages/next?waitSeconds=1", null)
+                    .statusCode());
+            assertEquals(400, send(app, "GET", "/queues/DEV.QUEUE.1/messages/nope", null).statusCode());
+        }
+
+        @Test
+        void invalidParametersAreRejectedBeforeTouchingMq() throws Exception {
+            assertEquals(400, send(app, "GET", "/queues/Q/messages/next?waitSeconds=301", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues/Q/messages/next?correlationId=XYZ", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues/Q/messages/next?raw=maybe&waitSeconds=300", null)
+                    .statusCode(), "a bad raw must not cost a 300 s wait");
+            assertEquals(400, send(app, "GET", "/queues/Q/messages?correlationId=zz", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues?name=BAD*NAME", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues?name=" + "Q".repeat(49), null).statusCode());
+            assertEquals(502, send(app, "GET", "/queues?name=DEV.*", null).statusCode(), "valid pattern goes to MQ");
+            assertEquals(400, send(app, "POST", "/queues/Q/messages", "Привет",
+                    "Content-Type", "text/plain; charset=utf-8", "X-MQ-Character-Set", "819").statusCode());
+            HttpResponse<String> bad = send(app, "POST", "/queues/Q/messages", "x",
+                    "Content-Type", "text/plain", "X-MQ-Character-Set", "999999");
+            assertEquals(400, bad.statusCode());
+            assertTrue(JSON.readTree(bad.body()).get("details").asText().contains("999999"), bad.body());
+        }
+
+        @Test
+        void crossSiteReadsAreNotBlocked() throws Exception {
+            assertEquals(200, send(app, "GET", "/responders", null,
+                    "Origin", "https://wiki.example", "Sec-Fetch-Site", "cross-site").statusCode());
+        }
+
+        @Test
+        void specHasNoSecurityRequirements() throws Exception {
+            JsonNode spec = spec(app);
+            // даже пустой объект заставил бы Swagger UI показать кнопку Authorize
+            assertTrue(spec.at("/components/securitySchemes").isMissingNode());
+            assertTrue(spec.at("/security").isMissingNode());
+            assertEquals(0, spec.at("/paths/~1queues~1{queue}~1messages/post/security").size());
+            assertTrue(spec.at("/info/description").asText().contains("Authentication is off"));
+        }
+    }
+}

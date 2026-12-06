@@ -2,6 +2,7 @@
 """E2E-тесты mq-workbench против IBM MQ (Docker, см. README «Тестирование»).
 
 Запуск: сервис на MQWB_URL (дефолт http://localhost:18080), очереди DEV.QUEUE.1..3 пусты.
+Если сервис запущен с API_TOKEN, передайте тот же токен в MQWB_TOKEN.
 """
 import json
 import os
@@ -11,11 +12,15 @@ import urllib.request
 import urllib.error
 
 BASE = os.environ.get("MQWB_URL", "http://localhost:18080")
+TOKEN = os.environ.get("MQWB_TOKEN")
 PASS, FAIL = [], []
 
 
 def call(method, path, body=None, headers=None, timeout=40):
-    req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers or {})
+    headers = dict(headers or {})
+    if TOKEN:
+        headers["Authorization"] = "Bearer " + TOKEN
+    req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, dict(r.headers), r.read()
@@ -46,6 +51,16 @@ def check(name, cond, info=""):
 # --- очистка перед стартом ---
 for q in ("DEV.QUEUE.1", "DEV.QUEUE.2", "DEV.QUEUE.3"):
     call("DELETE", f"/queues/{q}/messages")
+
+# 0. health: liveness в MQ не ходит, readiness — ходит; /health — устаревший синоним readiness
+st, hd, bd = call("GET", "/health/live")
+check("health live 200", st == 200 and json.loads(bd).get("status") == "ok", f"{st} {bd[:200]}")
+st, hd, bd = call("GET", "/health/ready")
+ready = json.loads(bd) if st == 200 else {}
+st2, _, bd2 = call("GET", "/health")
+check("health ready 200 with qmgr, /health the same",
+      st == 200 and ready.get("qmgr") == "QM1" and st2 == 200 and json.loads(bd2).get("qmgr") == "QM1",
+      f"{st} {bd[:200]} / {st2} {bd2[:200]}")
 
 # 1. PUT простого JSON
 st, hd, bd = call("POST", "/queues/DEV.QUEUE.1/messages",
@@ -314,6 +329,83 @@ st, hd, bd = call("GET", "/queues/DEV.QUEUE.1/messages?after=" + "CD" * 24)
 check("after с чужим MsgId -> 404", st == 404, f"{st} {bd[:150]}")
 st, hd, bd = call("DELETE", "/queues/DEV.QUEUE.1/messages")
 check("purge 5 (после пагинации)", json.loads(bd)["purged"] == 5, bd[:150])
+
+# 23. Список очередей (PCF). У пользователя может не быть прав на PCF — тогда 403 с объяснением
+st, hd, bd = call("GET", "/queues?name=DEV.*")
+if st == 200:
+    q1 = next((q for q in json.loads(bd)["queues"] if q["queue"] == "DEV.QUEUE.1"), None)
+    check("список очередей: DEV.QUEUE.1 — LOCAL с глубиной",
+          q1 is not None and q1["type"] == "LOCAL" and q1["depth"] == 0, bd[:300])
+else:
+    check("список очередей: 403 с объяснением прав PCF",
+          st == 403 and "PCF" in (json.loads(bd).get("cause") or ""), f"{st} {bd[:300]}")
+
+# 24. next с ожиданием: сообщение приходит через 1.5 с, а запрос его дожидается
+def put_later():
+    time.sleep(1.5)
+    call("POST", "/queues/DEV.QUEUE.1/messages", b'{"late":true}', {"Content-Type": "application/json"})
+
+
+threading.Thread(target=put_later, daemon=True).start()
+t0 = time.time()
+st, hd, bd = call("GET", "/queues/DEV.QUEUE.1/messages/next?waitSeconds=10")
+check("GET next дожидается сообщения", st == 200 and bd == b'{"late":true}' and time.time() - t0 >= 1,
+      f"{st} {bd[:100]} {time.time() - t0:.1f}s")
+st, hd, bd = call("GET", "/queues/DEV.QUEUE.1/messages")
+check("GET next не забирает сообщение", json.loads(bd)["depth"] == 1, bd[:100])
+call("DELETE", "/queues/DEV.QUEUE.1/messages")
+
+# 25. Фильтр по CorrelId: browse и DELETE next выбирают только своё
+corr_a, corr_b = "AA".ljust(48, "0"), "BB".ljust(48, "0")
+for c, body in ((corr_a, b"a"), (corr_b, b"b")):
+    call("POST", "/queues/DEV.QUEUE.2/messages", body, {"Content-Type": "text/plain", "X-MQ-Correlation-Id": c})
+st, hd, bd = call("GET", f"/queues/DEV.QUEUE.2/messages?correlationId={corr_b}")
+br = json.loads(bd)
+check("browse с correlationId", br["returned"] == 1 and br["messages"][0]["correlationId"] == corr_b, bd[:200])
+st, hd, bd = call("DELETE", f"/queues/DEV.QUEUE.2/messages/next?correlationId={corr_b}")
+check("DELETE next по CorrelId забирает своё", st == 200 and bd == b"b", f"{st} {bd[:60]}")
+st, hd, bd = call("GET", "/queues/DEV.QUEUE.2/messages")
+check("чужое сообщение осталось", json.loads(bd)["depth"] == 1, bd[:100])
+call("DELETE", "/queues/DEV.QUEUE.2/messages")
+
+# 26. Пустая очередь: next с ожиданием 1 с -> 404, без зависания
+t0 = time.time()
+st, hd, bd = call("DELETE", "/queues/DEV.QUEUE.3/messages/next?waitSeconds=1")
+check("next на пустой очереди -> 404", st == 404 and json.loads(bd)["details"] == "MQRC_NO_MSG_AVAILABLE"
+      and time.time() - t0 < 5, f"{st} {bd[:150]} {time.time() - t0:.1f}s")
+
+# 27. RPC с опечаткой в replyQueue: 404, и запрос в интеграцию не уходит
+st, hd, bd = call("POST", "/rpc?requestQueue=DEV.QUEUE.2&replyQueue=NO.SUCH.QUEUE&timeoutSeconds=2",
+                  b"{}", {"Content-Type": "application/json"})
+depth = json.loads(call("GET", "/queues/DEV.QUEUE.2/messages")[2])["depth"]
+check("rpc: опечатка в replyQueue -> 404 без осиротевшего запроса", st == 404 and depth == 0,
+      f"{st} depth={depth} {bd[:150]}")
+
+# 28. browse читает 32 КБ, но bodyLength — полная длина тела
+big = b'{"pad":"' + b"x" * (100 * 1024) + b'"}'
+call("POST", "/queues/DEV.QUEUE.1/messages", big, {"Content-Type": "application/json",
+                                                   "X-MQ-Properties": '{"operation":"Big"}'})
+m = json.loads(call("GET", "/queues/DEV.QUEUE.1/messages")[2])["messages"][0]
+check("browse: bodyLength полный при усечённом чтении", m["bodyTruncated"] is True and m["bodyLength"] == len(big)
+      and m["properties"] == {"operation": "Big"}, json.dumps({k: m[k] for k in ("bodyLength", "bodyTruncated")}))
+st, hd, bd = call("GET", f"/queues/DEV.QUEUE.1/messages/{m['messageId']}")
+check("полное тело — через чтение одного сообщения", st == 200 and bd == big, f"{st} len={len(bd)}")
+call("DELETE", "/queues/DEV.QUEUE.1/messages")
+
+# 29. Алиас (DEV.ALIAS -> DEV.QUEUE.1; e2e/run.sh его создаёт): атрибуты, put, browse и purge через алиас
+st, hd, bd = call("GET", "/queues/DEV.ALIAS")
+if st == 404:
+    print("SKIP алиас: на этом менеджере нет DEV.ALIAS (DEFINE QALIAS(DEV.ALIAS) TARGET(DEV.QUEUE.1))")
+else:
+    a = json.loads(bd)
+    check("GET алиаса: тип и цель", st == 200 and a["type"] == "ALIAS" and a["target"] == "DEV.QUEUE.1", bd[:200])
+    call("POST", "/queues/DEV.ALIAS/messages", b"via-alias", {"Content-Type": "text/plain"})
+    br = json.loads(call("GET", "/queues/DEV.ALIAS/messages")[2])
+    check("browse через алиас", br["returned"] == 1 and br["depth"] is None, json.dumps(br)[:200])
+    st, hd, bd = call("DELETE", "/queues/DEV.ALIAS/messages")
+    pr = json.loads(bd)
+    check("purge через алиас", st == 200 and pr["purged"] == 1
+          and json.loads(call("GET", "/queues/DEV.QUEUE.1")[2])["depth"] == 0, bd[:200])
 
 print(f"\n=== {len(PASS)} passed, {len(FAIL)} failed ===")
 if FAIL:

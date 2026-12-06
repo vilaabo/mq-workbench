@@ -1,0 +1,8 @@
+# в контекст сборки — только то, что нужно Dockerfile: Gradle-обвязка и app/
+*
+!gradlew
+!gradle.properties
+!settings.gradle.kts
+!gradle/
+!app/build.gradle.kts
+!app/src/

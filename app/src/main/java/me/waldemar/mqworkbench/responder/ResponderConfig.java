@@ -1,4 +1,4 @@
-package me.waldemar;
+package me.waldemar.mqworkbench.responder;
 
 import io.javalin.openapi.OpenApiDescription;
 import io.javalin.openapi.OpenApiExample;
@@ -10,8 +10,8 @@ import io.javalin.openapi.OpenApiRequired;
  * Null-поля заменяются дефолтами в {@link #normalized()}.
  */
 public record ResponderConfig(
-        @OpenApiRequired
-        @OpenApiDescription("Unique responder name; also its identifier in the /responders URL")
+        @OpenApiDescription("Unique responder name: latin letters, digits, '.', '_' and '-', up to 64 characters. "
+                + "PUT takes it from the URL (if given here, it must match); the deprecated POST requires it")
         @OpenApiExample("orders-stub")
         String name,
 
@@ -30,8 +30,8 @@ public record ResponderConfig(
         @OpenApiExample("http://localhost:8888")
         String wiremockUrl,
 
-        @OpenApiDescription("Stub path; {operation} is replaced with the operation property value. "
-                + "Default /mq/{operation}")
+        @OpenApiDescription("Stub path; {operation} is replaced with the operation property value and "
+                + "{queue} with requestQueue. Default /mq/{operation}")
         @OpenApiExample("/mq/{operation}")
         String pathTemplate,
 
@@ -56,6 +56,13 @@ public record ResponderConfig(
     public static final String CORRELATION_MSG_ID = "msgId";
     public static final String CORRELATION_CORR_ID = "corrId";
 
+    /** Та же конфигурация под другим именем: в PUT имя берётся из URL. */
+    @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
+    public ResponderConfig withName(String newName) {
+        return new ResponderConfig(newName, requestQueue, replyQueue, wiremockUrl, pathTemplate, operationProperty,
+                correlation, wiremockTimeoutSeconds, useRequestReplyToQueue);
+    }
+
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public ResponderConfig normalized() {
         String path = pathTemplate == null || pathTemplate.isBlank() ? "/mq/{operation}" : pathTemplate.trim();
@@ -76,6 +83,11 @@ public record ResponderConfig(
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public void validate() {
         require(name, "name");
+        // имя живёт в URL (/responders/{name}) — без пробелов, слэшей и символов, требующих кодирования
+        if (!name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) {
+            throw new IllegalArgumentException("name must be 1-64 characters: latin letters, digits, '.', '_' "
+                    + "or '-', starting with a letter or digit; got: " + name);
+        }
         require(requestQueue, "requestQueue");
         require(wiremockUrl, "wiremockUrl");
         try {
