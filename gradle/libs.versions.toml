@@ -1,5 +1,5 @@
 [versions]
-ibm-mq = "9.4.5.1"
+ibm-mq = "10.0.1.0"
 javalin = "7.3.0"
 javalin-openapi = "7.3.0"
 jackson = "2.23.0"
