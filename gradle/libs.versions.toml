@@ -7,7 +7,7 @@ slf4j = "2.0.20"
 # версия задаётся и в OpenApiDocs.SWAGGER_UI_VERSION — HttpApiTest проверяет, что страница её находит
 swagger-ui = "5.36.0"
 junit-jupiter = "5.12.1"
-shadow = "9.6.0"
+shadow = "9.6.1"
 # транзитивные от клиента MQ: поднимаем до версий без известных уязвимостей (OSV)
 org-json = "20260814"
 bouncycastle = "1.87"
