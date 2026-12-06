@@ -374,7 +374,7 @@ All errors are JSON: `{"error","details","mqCompletionCode","mqReasonCode","caus
 - Responder delivery is at-least-once: if the connection breaks exactly while the reply is being committed, the request may be processed again and answered twice.
 - The manual endpoints (`DELETE .../messages/{messageId}`, `/rpc`) work outside syncpoint: a consumed message lives on in the HTTP response only.
 - Browse reads the first 32 KB of each message; use the single-message endpoint for the full payload.
-- Browse filters only by CorrelId; searching by body text or property value is on the roadmap.
+- Browse filters only by CorrelId, not by body text or property value.
 - Queue names containing `/` cannot be addressed through the path.
 
 ## Testing
@@ -405,12 +405,6 @@ Locally, one command starts IBM MQ and WireMock in containers, builds the servic
 In GitHub Actions the same suites run on every pull request and push to `main`, with IBM MQ and WireMock as service containers; **Actions → e2e → Run workflow** repeats them on demand.
 
 Both scripts honor `MQWB_URL` (default `http://localhost:18080`) and `MQWB_TOKEN` (when the service runs with `API_TOKEN`); the responder suite also honors `WIREMOCK_URL` (default `http://localhost:8888`). They clean up after themselves and expect `DEV.QUEUE.1..3`, which the developer image creates out of the box.
-
-## Roadmap
-
-- Browse filters by body text and property value (`?contains=`, `?property=`)
-- Chaos modes for responders (delays, duplicate replies, malformed bodies)
-- Dead-letter queue replay (put a DLQ message back on its original destination)
 
 ## Contributing
 
