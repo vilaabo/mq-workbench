@@ -6,12 +6,26 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Javalin и javalin-openapi выходят одной версией — обновляются вместе, включая мажорные
       javalin:
         patterns: ["io.javalin*"]
+      # минорные и патч-обновления остального — одним PR; мажорные остаются отдельными PR
+      gradle-minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # клиент MQ — ядро сервиса: переход на новую мажорную версию (линия LTS) делается отдельно,
+      # после проверки версии менеджера очередей на стенде
+      - dependency-name: com.ibm.mq:com.ibm.mq.allclient
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # все обновления экшенов — одним PR
+      actions:
+        patterns: ["*"]
   # базовые образы в Dockerfile; Java остаётся 21 — переход на новую LTS делается отдельно
   - package-ecosystem: docker
     directory: /
