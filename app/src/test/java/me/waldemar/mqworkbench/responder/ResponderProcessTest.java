@@ -18,8 +18,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -364,6 +367,50 @@ class ResponderProcessTest {
                 paths.get(0));
         assertTrue(headers.get(0).getFirst("X-MQ-Encoded-Headers").contains("X-MQ-Operation"));
         assertEquals(DeliveryOutcome.REPLIED, r.journal(1).get(0).outcome());
+    }
+
+    @Test
+    void stubResponseHeaderNamesKeepTheirCase() throws Exception {
+        // MQ-свойства чувствительны к регистру. JDK HttpServer сам переписывает имена заголовков
+        // (X-mq-usr-orderstatus), поэтому этот стаб пишет ответ байтами — как его пишет WireMock
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread.ofVirtual().start(() -> {
+                try (Socket s = server.accept()) {
+                    readRequest(s.getInputStream());
+                    s.getOutputStream().write(("HTTP/1.1 200 OK\r\n"
+                            + "Content-Type: application/json\r\n"
+                            + "X-MQ-Usr-orderStatus: ACCEPTED\r\n"
+                            + "Content-Length: 2\r\n"
+                            + "Connection: close\r\n\r\n{}").getBytes(StandardCharsets.US_ASCII));
+                } catch (IOException ignored) {
+                    // тест увидит, что ответа нет
+                }
+            });
+            Responder r = responder("http://127.0.0.1:" + server.getLocalPort(), "R.Q", 2);
+
+            assertEquals(Disposition.COMMIT, r.process(request(), capture()));
+
+            StoredMessage reply = parsed((MQMessage) sent.get(0)[0]);
+            assertEquals(Map.of("orderStatus", "ACCEPTED"), reply.properties());
+            assertEquals(Map.of("orderStatus", "ACCEPTED"), r.journal(1).get(0).reply().properties());
+        }
+    }
+
+    /** Читает HTTP-запрос целиком: заголовки до пустой строки и тело по Content-Length. */
+    private static void readRequest(InputStream in) throws IOException {
+        StringBuilder head = new StringBuilder();
+        while (!head.toString().endsWith("\r\n\r\n")) {
+            int b = in.read();
+            if (b < 0) return;
+            head.append((char) b);
+        }
+        int length = 0;
+        for (String line : head.toString().split("\r\n")) {
+            if (line.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) {
+                length = Integer.parseInt(line.substring("content-length:".length()).trim());
+            }
+        }
+        in.readNBytes(length);
     }
 
     @Test

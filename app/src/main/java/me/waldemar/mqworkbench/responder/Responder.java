@@ -20,16 +20,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.net.ConnectException;
-import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpConnectTimeoutException;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -82,7 +75,7 @@ public class Responder implements Runnable {
 
     private final ResponderConfig cfg;
     private final MqConnectionFactory mqFactory;
-    private final HttpClient http;
+    private final StubClient stubClient;
     private final Thread thread;
     private final String startedAt = Instant.now().toString();
     private volatile Runnable onExit = () -> {};
@@ -111,9 +104,7 @@ public class Responder implements Runnable {
     Responder(ResponderConfig cfg, MqConnectionFactory mqFactory) {
         this.cfg = cfg;
         this.mqFactory = mqFactory;
-        this.http = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(cfg.wiremockTimeoutSeconds()))
-                .build();
+        this.stubClient = new StubClient(cfg.wiremockTimeoutSeconds(), "responder-" + cfg.name() + "-stub");
         // платформенный поток, а не виртуальный: клиент MQ ждёт внутри synchronized, а на JDK 21 это
         // закрепило бы виртуальный поток за carrier-ом. Респондеров единицы — поток на каждого не стоит ничего
         this.thread = Thread.ofPlatform().name("responder-" + cfg.name()).daemon(true).unstarted(this);
@@ -249,7 +240,6 @@ public class Responder implements Runnable {
             }
         } finally {
             state = State.STOPPED;
-            http.close();
             log.info("[{}] stopped", cfg.name());
             onExit.run();
         }
@@ -287,7 +277,7 @@ public class Responder implements Runnable {
 
         String url = stubUrl(d.operation);
         long started = System.nanoTime();
-        HttpResponse<byte[]> resp;
+        StubClient.Response resp;
         try {
             resp = callWiremock(url, request, d.operation);
         } catch (InterruptedException e) {
@@ -295,12 +285,12 @@ public class Responder implements Runnable {
             record(DeliveryOutcome.RETURNED_TO_QUEUE, d, stubCall(url, null, started, null), null,
                     "Responder is stopping");
             return Disposition.BACKOUT;
-        } catch (ConnectException | HttpConnectTimeoutException e) {
+        } catch (StubClient.Unreachable e) {
             // WireMock лежит: это не вина сообщения — оно ждёт в очереди без счёта попыток
             failedAttempts.put(id, failures);
             setState(State.STUB_UNAVAILABLE);
             retried.incrementAndGet();
-            lastError = "WireMock unreachable at " + url + ": " + e;
+            lastError = "WireMock unreachable at " + url + ": " + e.getMessage();
             record(DeliveryOutcome.STUB_UNAVAILABLE, d, stubCall(url, null, started, null), null, lastError);
             log.warn("[{}] {}; message stays in the queue", cfg.name(), lastError);
             return Disposition.BACKOUT;
@@ -308,17 +298,17 @@ public class Responder implements Runnable {
             return transientFailure(d, stubCall(url, null, started, null), "WireMock call failed: " + e);
         }
         if (state == State.STUB_UNAVAILABLE) setState(State.RUNNING);
-        JournalStubCall call = stubCall(url, resp.statusCode(), started, preview(resp));
+        JournalStubCall call = stubCall(url, resp.status(), started, preview(resp));
 
-        if (resp.statusCode() == 204) {
+        if (resp.status() == 204) {
             failedAttempts.remove(id);
             silenced.incrementAndGet();
             record(DeliveryOutcome.SILENCED, d, call, null, null);
             log.info("[{}] operation={}: stub answered 204, staying silent", cfg.name(), d.operation);
             return Disposition.COMMIT;
         }
-        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            return dropped(DeliveryOutcome.STUB_ERROR, d, call, "WireMock returned HTTP " + resp.statusCode()
+        if (resp.status() < 200 || resp.status() >= 300) {
+            return dropped(DeliveryOutcome.STUB_ERROR, d, call, "WireMock returned HTTP " + resp.status()
                     + " for operation=" + d.operation + snippet(call.bodyPreview()));
         }
 
@@ -426,19 +416,16 @@ public class Responder implements Runnable {
      * тело (текст в UTF-8, чтобы матчеры по телу работали для любого CCSID) и заголовки X-MQ-*, —
      * плюс X-MQ-Operation и X-MQ-Queue.
      */
-    private HttpResponse<byte[]> callWiremock(String url, StoredMessage request, String operation)
+    private StubClient.Response callWiremock(String url, StoredMessage request, String operation)
             throws IOException, InterruptedException {
         HttpCodec.HttpBody body = HttpCodec.httpBody(request, false);
         Map<String, String> extra = new LinkedHashMap<>();
         extra.put("X-MQ-Operation", operation);
         extra.put("X-MQ-Queue", cfg.requestQueue());
-        HttpRequest.Builder rb = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(Duration.ofSeconds(cfg.wiremockTimeoutSeconds()))
-                .header("Content-Type", body.contentType());
-        HttpCodec.messageHeaders(request, extra).forEach(rb::header);
-        return http.send(rb.POST(HttpRequest.BodyPublishers.ofByteArray(body.bytes())).build(),
-                HttpResponse.BodyHandlers.ofByteArray());
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", body.contentType());
+        headers.putAll(HttpCodec.messageHeaders(request, extra));
+        return stubClient.post(url, headers, body.bytes());
     }
 
     /**
@@ -450,13 +437,10 @@ public class Responder implements Runnable {
     /** Ответ и то, что о нём нужно журналу: MQMessage после сборки обратно не разбирается. */
     private record BuiltReply(MQMessage message, Map<String, String> properties, int bodyLength, String bodyText) {}
 
-    private BuiltReply buildReply(StoredMessage request, HttpResponse<byte[]> resp) throws IOException {
-        Map<String, String> headers = new LinkedHashMap<>();
-        resp.headers().map().forEach((name, values) -> {
-            if (!values.isEmpty()) headers.put(name, values.get(0));
-        });
-        PutOptions stub = HttpCodec.parsePutOptions(HttpCodec.caseInsensitive(headers));
-        byte[] body = HttpCodec.requestBody(resp.body(), resp.headers().firstValue("Content-Type").orElse(null), stub);
+    private BuiltReply buildReply(StoredMessage request, StubClient.Response resp) throws IOException {
+        // имена заголовков — как их прислал стаб: X-MQ-Usr-orderStatus задаёт свойство orderStatus
+        PutOptions stub = HttpCodec.parsePutOptions(HttpCodec.caseInsensitive(resp.headers()));
+        byte[] body = HttpCodec.requestBody(resp.body(), resp.header("Content-Type"), stub);
 
         String mode = cfg.correlation().toLowerCase(Locale.ROOT);
         boolean auto = ResponderConfig.CORRELATION_AUTO.equalsIgnoreCase(mode);
@@ -521,7 +505,7 @@ public class Responder implements Runnable {
         return new JournalStubCall(url, status, (System.nanoTime() - startedNanos) / 1_000_000, preview);
     }
 
-    private static String preview(HttpResponse<byte[]> resp) {
+    private static String preview(StubClient.Response resp) {
         byte[] body = resp.body();
         return body == null || body.length == 0 ? null : truncate(new String(body, responseCharset(resp)));
     }
@@ -554,8 +538,8 @@ public class Responder implements Runnable {
         if (!stopRequested) state = s;
     }
 
-    private static Charset responseCharset(HttpResponse<byte[]> resp) {
-        return HttpCodec.contentTypeCharset(resp.headers().firstValue("Content-Type").orElse(null), false);
+    private static Charset responseCharset(StubClient.Response resp) {
+        return HttpCodec.contentTypeCharset(resp.header("Content-Type"), false);
     }
 
     private static void sleepQuietly(long ms) {
