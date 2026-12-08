@@ -92,6 +92,11 @@ final class OpenApiDocs {
             new HeaderDoc("X-MQ-Encoded-Headers", "string",
                     "Names of headers whose values are URL-encoded — as reading a message returns them", null));
 
+    /** Имена документированных заголовков отправки — тест сверяет их с тем, что принимает HttpCodec. */
+    static List<String> requestHeaderNames() {
+        return REQUEST_HEADERS.stream().map(HeaderDoc::name).toList();
+    }
+
     /** Для /rpc два заголовка значат другое: умолчания берутся из параметров вызова. */
     private static final Map<String, String> RPC_HEADER_DESCRIPTIONS = Map.of(
             "X-MQ-Message-Type", "REQUEST by default here; override only if the integration expects otherwise",

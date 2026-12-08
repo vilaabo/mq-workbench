@@ -84,6 +84,7 @@ class QueueRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void listQueues(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx, "name", "includeSystem");
         String name = ctx.queryParam("name");
         String pattern = name == null || name.isBlank() ? "*" : name.trim();
         // имя MQ: до 48 символов из A-Z a-z 0-9 . _ / %, звёздочка — только в конце (generic-имя)
@@ -111,6 +112,7 @@ class QueueRoutes {
                     example = "DEV.QUEUE.1"),
             responses = @OpenApiResponse(status = "200", content = @OpenApiContent(from = QueueDirectory.Queue.class)))
     void queueInfo(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx);
         ctx.json(directory.describe(ctx.pathParam("queue")));
     }
 
@@ -144,6 +146,7 @@ class QueueRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void browse(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx, "limit", "after", "correlationId");
         String queue = ctx.pathParam("queue");
         int limit = Params.intQuery(ctx, "limit", DEFAULT_BROWSE_LIMIT, 1, MAX_BROWSE_LIMIT);
         byte[] after = Params.idQuery(ctx, "after");
@@ -195,6 +198,7 @@ class QueueRoutes {
                             + "queue manager", content = @OpenApiContent(from = ErrorResponse.class))
             })
     void put(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx);
         String queue = ctx.pathParam("queue");
         PutOptions opts = putOptions(ctx);
         byte[] body = HttpCodec.requestBody(ctx.bodyAsBytes(), ctx.contentType(), opts);
@@ -230,9 +234,10 @@ class QueueRoutes {
         // у очистки нет параметров. ?correlationId=... здесь почти наверняка значит, что забыли /next
         // в пути, и молча очистить всю очередь вместо одного сообщения нельзя
         if (!ctx.queryParamMap().isEmpty()) {
-            throw new BadInput("Purge takes no query parameters, got: "
-                    + String.join(", ", ctx.queryParamMap().keySet()) + ". Nothing was deleted. "
-                    + "To consume one message use DELETE /queues/" + queue + "/messages/next (or /{messageId})");
+            throw new BadInput(BadInput.Kind.UNKNOWN_NAME, "Unknown query parameter '"
+                    + ctx.queryParamMap().keySet().iterator().next() + "': purge takes no query parameters. "
+                    + "Nothing was deleted. To consume one message use DELETE /queues/" + queue
+                    + "/messages/next (or /{messageId})");
         }
         MqService.PurgeResult r = mq.purge(queue);
         ctx.json(new PurgeResponse(queue, r.purged(), r.remaining()));
@@ -323,6 +328,7 @@ class QueueRoutes {
     }
 
     private void readOne(Context ctx, boolean destructive) throws MQException, IOException {
+        Params.allowOnly(ctx, "correlationId", "waitSeconds", "raw");
         String queue = ctx.pathParam("queue");
         String id = ctx.pathParam("messageId");
         byte[] messageId = NEXT.equalsIgnoreCase(id) ? null : HttpCodec.parseId(id, "messageId");
@@ -412,6 +418,7 @@ class QueueRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void rpc(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx, "requestQueue", "replyQueue", "timeoutSeconds", "correlation", "raw");
         String requestQueue = Params.requireQuery(ctx, "requestQueue");
         String replyQueue = Params.requireQuery(ctx, "replyQueue");
         int timeout = Params.intQuery(ctx, "timeoutSeconds", DEFAULT_RPC_TIMEOUT_SECONDS, 1, MAX_WAIT_SECONDS);
@@ -452,7 +459,11 @@ class QueueRoutes {
     // ---------- общее ----------
 
     private static PutOptions putOptions(Context ctx) {
-        return HttpCodec.parsePutOptions(HttpCodec.caseInsensitive(ctx.headerMap()));
+        Map<String, String> headers = HttpCodec.caseInsensitive(ctx.headerMap());
+        // только для API: ответы стабов респондеров читаются тем же parsePutOptions, но мягко —
+        // существующие маппинги WireMock не должны сломаться из-за лишнего заголовка
+        HttpCodec.rejectUnknownHeaders(headers);
+        return HttpCodec.parsePutOptions(headers);
     }
 
     /** Одно сообщение: тело — телом HTTP-ответа, MQMD и свойства — заголовками X-MQ-*. */

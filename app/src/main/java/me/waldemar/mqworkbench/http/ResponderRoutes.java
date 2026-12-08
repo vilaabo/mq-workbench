@@ -8,7 +8,12 @@ import io.javalin.openapi.OpenApiContent;
 import io.javalin.openapi.OpenApiParam;
 import io.javalin.openapi.OpenApiRequestBody;
 import io.javalin.openapi.OpenApiResponse;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import me.waldemar.mqworkbench.codec.BadInput;
+import me.waldemar.mqworkbench.codec.DidYouMean;
 import me.waldemar.mqworkbench.responder.JournalEntry;
 import me.waldemar.mqworkbench.responder.Responder;
 import me.waldemar.mqworkbench.responder.ResponderConfig;
@@ -17,9 +22,13 @@ import me.waldemar.mqworkbench.responder.ResponderStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.RecordComponent;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
+import java.util.stream.Stream;
 
 /**
  * Листенеры с ответами из WireMock. Как респондер работает и что получает стаб — в описании раздела
@@ -28,6 +37,11 @@ import java.util.List;
 class ResponderRoutes {
 
     private static final Logger log = LoggerFactory.getLogger(ResponderRoutes.class);
+
+    /** Неизвестные поля проверяются явно (rejectUnknownFields) — с подсказкой, а не исключением Jackson. */
+    private static final ObjectMapper CONFIG_JSON = JsonMapper.builder()
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
 
     private static final String CONFIG_EXAMPLE = "{\n"
             + "  \"requestQueue\": \"APP.REQUEST.Q\",\n"
@@ -76,6 +90,7 @@ class ResponderRoutes {
                             + "repeat in a few seconds", content = @OpenApiContent(from = ErrorResponse.class))
             })
     void putResponder(Context ctx) {
+        Params.allowOnly(ctx);
         String name = ctx.pathParam("name");
         ResponderManager.Upsert result = responders.put(name, configBody(ctx));
         if (result.created()) {
@@ -116,6 +131,7 @@ class ResponderRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void createResponder(Context ctx) {
+        Params.allowOnly(ctx);
         ResponderStatus status = responders.create(configBody(ctx));
         ctx.header("Location", location(status.name()));
         ctx.status(HttpStatus.CREATED);
@@ -132,6 +148,7 @@ class ResponderRoutes {
             tags = "responders",
             responses = @OpenApiResponse(status = "200", content = @OpenApiContent(from = ResponderStatus[].class)))
     void listResponders(Context ctx) {
+        Params.allowOnly(ctx);
         ctx.json(responders.list());
     }
 
@@ -150,6 +167,7 @@ class ResponderRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void getResponder(Context ctx) {
+        Params.allowOnly(ctx);
         String name = ctx.pathParam("name");
         ResponderStatus status = responders.status(name);
         if (status == null) {
@@ -179,6 +197,7 @@ class ResponderRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void deleteResponder(Context ctx) {
+        Params.allowOnly(ctx);
         String name = ctx.pathParam("name");
         ResponderManager.Deletion deletion = responders.delete(name);
         if (deletion == null) {
@@ -212,6 +231,7 @@ class ResponderRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void responderJournal(Context ctx) {
+        Params.allowOnly(ctx, "limit");
         String name = ctx.pathParam("name");
         int limit = Params.intQuery(ctx, "limit", 50, 1, Responder.JOURNAL_CAPACITY);
         List<JournalEntry> entries = responders.journal(name, limit);
@@ -239,6 +259,7 @@ class ResponderRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void resetResponder(Context ctx) {
+        Params.allowOnly(ctx);
         String name = ctx.pathParam("name");
         ResponderStatus status = responders.reset(name);
         if (status == null) {
@@ -249,12 +270,47 @@ class ResponderRoutes {
     }
 
     private static ResponderConfig configBody(Context ctx) {
+        JsonNode body;
+        ResponderConfig cfg;
         try {
-            return ctx.bodyAsClass(ResponderConfig.class);
+            body = CONFIG_JSON.readTree(ctx.bodyAsBytes());
+            if (body == null || !body.isObject()) {
+                throw new BadInput("Request body must be a ResponderConfig JSON object");
+            }
+            rejectUnknownFields(body);
+            cfg = CONFIG_JSON.treeToValue(body, ResponderConfig.class);
+        } catch (BadInput e) {
+            throw e;
         } catch (Exception e) {
             Throwable root = e;
             while (root.getCause() != null) root = root.getCause();
             throw new BadInput("Request body must be a ResponderConfig JSON object: " + root.getMessage());
+        }
+        return cfg;
+    }
+
+    /** Поля конфигурации и статуса: вывод GET /responders/{name} можно отправить в PUT как есть. */
+    private static final List<String> KNOWN_FIELDS = Stream.concat(
+                    Arrays.stream(ResponderConfig.class.getRecordComponents()),
+                    Arrays.stream(ResponderStatus.class.getRecordComponents()))
+            .map(RecordComponent::getName)
+            .distinct()
+            .toList();
+
+    private static final List<String> CONFIG_FIELDS = Arrays.stream(ResponderConfig.class.getRecordComponents())
+            .map(RecordComponent::getName)
+            .toList();
+
+    /**
+     * Неизвестное поле — 400: "replyQeue" иначе молча отбрасывается, респондер создаётся без очереди ответов,
+     * и каждое сообщение выбрасывается с исходом NO_REPLY_QUEUE.
+     */
+    private static void rejectUnknownFields(JsonNode body) {
+        for (Iterator<String> it = body.fieldNames(); it.hasNext(); ) {
+            String field = it.next();
+            if (KNOWN_FIELDS.contains(field)) continue;
+            throw new BadInput(BadInput.Kind.UNKNOWN_NAME, "Unknown responder field '" + field + "'."
+                    + DidYouMean.hint(field, CONFIG_FIELDS) + " Fields: " + String.join(", ", CONFIG_FIELDS));
         }
     }
 

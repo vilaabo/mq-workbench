@@ -66,6 +66,56 @@ public final class HttpCodec {
 
     // ---------- запрос ----------
 
+    /** Заголовки, которые принимает отправка сообщения (кроме X-MQ-Usr-* / X-MQ-Prop-*). Документация — в OpenApiDocs. */
+    public static final List<String> REQUEST_HEADERS = List.of(
+            "X-MQ-Message-Type", "X-MQ-Format", "X-MQ-Character-Set", "X-MQ-Encoding", "X-MQ-Message-Id",
+            "X-MQ-Correlation-Id", "X-MQ-Reply-To-Queue", "X-MQ-Reply-To-Queue-Manager", "X-MQ-Priority",
+            "X-MQ-Persistence", "X-MQ-Expiry", PROPERTIES, ENCODED);
+
+    /**
+     * Заголовки, которые бывают только в ответе (чтение сообщения, /rpc, запрос к стабу). При отправке они
+     * молча игнорируются: копирование всех заголовков прочитанного сообщения должно по-прежнему работать.
+     */
+    public static final List<String> RESPONSE_ONLY_HEADERS = List.of(
+            "X-MQ-Mqmd-Format", "X-MQ-Put-DateTime", "X-MQ-User-Id", "X-MQ-Put-Appl-Name", "X-MQ-Body-Truncated",
+            PROPERTIES_OMITTED, "X-MQ-Request-Message-Id", "X-MQ-Operation", "X-MQ-Queue");
+
+    /**
+     * Неизвестный X-MQ-* заголовок — 400 с подсказкой: X-MQ-ReplyToQ или X-MQ-Priorty иначе молча
+     * пропускаются, и сообщение уходит без ReplyToQ или с приоритетом по умолчанию.
+     */
+    public static void rejectUnknownHeaders(Map<String, String> headers) {
+        for (String name : headers.keySet()) {
+            if (!startsWithIgnoreCase(name, "X-MQ-")) continue;
+            if (startsWithIgnoreCase(name, USR_PREFIX) || startsWithIgnoreCase(name, PROP_PREFIX)) continue;
+            if (containsIgnoreCase(REQUEST_HEADERS, name) || containsIgnoreCase(RESPONSE_ONLY_HEADERS, name)) continue;
+            String alias = MQMD_NAMES.get(name.substring("X-MQ-".length()).replaceAll("[-_]", "")
+                    .toLowerCase(Locale.ROOT));
+            String hint = alias != null ? " Did you mean " + alias + "?" : DidYouMean.hint(name, REQUEST_HEADERS);
+            throw new BadInput(BadInput.Kind.UNKNOWN_NAME, "Unknown header " + name + "." + hint
+                    + " Message properties go in X-MQ-Usr-<name>, X-MQ-Prop-<folder.name> or " + PROPERTIES
+                    + "; the MQMD headers are: " + String.join(", ", REQUEST_HEADERS));
+        }
+    }
+
+    /** Имена полей MQMD (как в RFHUtil и документации IBM) → наш заголовок: для подсказки в ошибке. */
+    private static final Map<String, String> MQMD_NAMES = Map.of(
+            "msgid", "X-MQ-Message-Id",
+            "correlid", "X-MQ-Correlation-Id",
+            "replytoq", "X-MQ-Reply-To-Queue",
+            "replytoqmgr", "X-MQ-Reply-To-Queue-Manager",
+            "msgtype", "X-MQ-Message-Type",
+            "codedcharsetid", "X-MQ-Character-Set",
+            "ccsid", "X-MQ-Character-Set",
+            "charset", "X-MQ-Character-Set");
+
+    private static boolean containsIgnoreCase(List<String> names, String name) {
+        for (String n : names) {
+            if (n.equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
     /**
      * Параметры отправки из заголовков запроса (карта — регистронезависимая, см. {@link #caseInsensitive}).
      * Значения, перечисленные в X-MQ-Encoded-Headers, URL-декодируются — так их отдаёт чтение.

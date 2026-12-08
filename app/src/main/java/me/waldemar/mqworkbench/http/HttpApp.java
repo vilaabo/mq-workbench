@@ -141,6 +141,7 @@ public final class HttpApp {
             responses = @OpenApiResponse(status = "200", description = "The service is up",
                     content = @OpenApiContent(from = LiveResponse.class)))
     private void live(Context ctx) {
+        Params.allowOnly(ctx);
         ctx.json(new LiveResponse("ok", BuildInfo.VERSION));
     }
 
@@ -156,6 +157,7 @@ public final class HttpApp {
             responses = @OpenApiResponse(status = "200", description = "The queue manager answers",
                     content = @OpenApiContent(from = HealthResponse.class)))
     private void ready(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx);
         mq.ping();
         ctx.json(new HealthResponse("ok", cfg.qmgr(), cfg.host() + ":" + cfg.port(), BuildInfo.VERSION));
     }

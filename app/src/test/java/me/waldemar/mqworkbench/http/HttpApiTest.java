@@ -363,6 +363,83 @@ class HttpApiTest {
         }
 
         @Test
+        void typosInQueryParametersAreRejectedWithAHint() throws Exception {
+            // раньше ?wait=5 молча игнорировался: GET отвечал 404 сразу, а не ждал
+            assertHint(send(app, "GET", "/queues/Q/messages/next?wait=5", null), "waitSeconds");
+            // а DELETE .../next?correlationid=... забирал первое попавшееся сообщение вместо своего
+            assertHint(send(app, "DELETE", "/queues/Q/messages/next?correlationid=AB", null), "correlationId");
+            assertHint(send(app, "POST", "/rpc?requestQueue=A&replyQueue=B&timeout=5", "x",
+                    "Content-Type", "text/plain"), "timeoutSeconds");
+            assertHint(send(app, "GET", "/queues?Name=DEV.*", null), "name");
+        }
+
+        @Test
+        void everyOperationAcceptsExactlyItsDocumentedQueryParameters() throws Exception {
+            JsonNode paths = spec(app).get("paths");
+            for (Iterator<Map.Entry<String, JsonNode>> it = paths.fields(); it.hasNext(); ) {
+                Map.Entry<String, JsonNode> p = it.next();
+                String concrete = p.getKey().replace("{messageId}", "next").replaceAll("\\{[^}]+}", "X");
+                for (Iterator<Map.Entry<String, JsonNode>> m = p.getValue().fields(); m.hasNext(); ) {
+                    Map.Entry<String, JsonNode> op = m.next();
+                    String method = op.getKey().toUpperCase();
+                    String body = method.equals("GET") || method.equals("DELETE") ? null : "{}";
+                    List<String> documented = new ArrayList<>();
+                    for (JsonNode param : op.getValue().path("parameters")) {
+                        if ("query".equals(param.path("in").asText())) documented.add(param.get("name").asText());
+                    }
+                    String query = String.join("&", documented.stream().map(n -> n + "=1").toList());
+                    HttpResponse<String> all = send(app, method, concrete + (query.isEmpty() ? "" : "?" + query), body);
+                    assertTrue(!all.body().contains("Unknown query parameter"),
+                            method + " " + p.getKey() + " must accept " + documented + ": " + all.body());
+                    HttpResponse<String> extra = send(app, method, concrete + "?notAParameter=1", body);
+                    assertEquals(400, extra.statusCode(), method + " " + p.getKey());
+                    assertTrue(extra.body().contains("Unknown query parameter 'notAParameter'"), extra.body());
+                }
+            }
+        }
+
+        @Test
+        void unknownMqHeadersAreRejectedButResponseOnlyOnesAreIgnored() throws Exception {
+            assertHint(send(app, "POST", "/queues/Q/messages", "x", "Content-Type", "text/plain",
+                    "X-MQ-ReplyToQ", "R"), "X-MQ-Reply-To-Queue");
+            assertHint(send(app, "POST", "/queues/Q/messages", "x", "Content-Type", "text/plain",
+                    "X-MQ-Priorty", "5"), "X-MQ-Priority");
+            // заголовки прочитанного сообщения можно отправить обратно как есть: запрос уходит в MQ
+            assertEquals(502, send(app, "POST", "/queues/Q/messages", "x", "Content-Type", "text/plain",
+                    "X-MQ-Put-DateTime", "2026-01-01T00:00:00Z", "X-MQ-Mqmd-Format", "MQSTR",
+                    "X-MQ-User-Id", "app", "X-MQ-Usr-anything", "v").statusCode());
+            assertEquals(OpenApiDocs.requestHeaderNames(), me.waldemar.mqworkbench.codec.HttpCodec.REQUEST_HEADERS,
+                    "documented request headers are the ones the codec accepts");
+        }
+
+        @Test
+        void unknownResponderFieldsAreRejectedButGetOutputCanBePutBack() throws Exception {
+            HttpResponse<String> typo = send(app, "PUT", "/responders/typo",
+                    "{\"requestQueue\":\"Q\",\"wiremockUrl\":\"http://wiremock:8080\",\"replyQeue\":\"R\"}",
+                    "Content-Type", "application/json");
+            assertHint(typo, "replyQueue");
+
+            HttpResponse<String> created = send(app, "PUT", "/responders/roundtrip",
+                    "{\"requestQueue\":\"Q\",\"replyQueue\":\"R\",\"wiremockUrl\":\"http://wiremock:8080\","
+                            + "\"correlation\":\"MSGID\"}", "Content-Type", "application/json");
+            assertEquals(201, created.statusCode(), created.body());
+            assertEquals("msgId", JSON.readTree(created.body()).get("correlation").asText(), "canonical form");
+            String status = send(app, "GET", "/responders/roundtrip", null).body();
+            HttpResponse<String> again = send(app, "PUT", "/responders/roundtrip", status,
+                    "Content-Type", "application/json");
+            assertEquals(200, again.statusCode(), "GET output is a valid PUT body: " + again.body());
+            assertEquals(JSON.readTree(status).get("startedAt"), JSON.readTree(again.body()).get("startedAt"),
+                    "same config — not restarted");
+            send(app, "DELETE", "/responders/roundtrip", null);
+        }
+
+        private void assertHint(HttpResponse<String> r, String suggestion) throws Exception {
+            assertEquals(400, r.statusCode(), r.body());
+            String details = JSON.readTree(r.body()).get("details").asText();
+            assertTrue(details.contains("Did you mean " + suggestion + "?"), details);
+        }
+
+        @Test
         void allZeroIdsAreRefusedBecauseMqMatchesAnyMessage() throws Exception {
             assertEquals(400, send(app, "DELETE", "/queues/Q/messages/00", null).statusCode());
             assertEquals(400, send(app, "GET", "/queues/Q/messages/" + "0".repeat(48), null).statusCode());

@@ -74,7 +74,7 @@ public record ResponderConfig(
                 wiremockUrl == null ? null : wiremockUrl.trim().replaceAll("/+$", ""),
                 path,
                 operationProperty == null || operationProperty.isBlank() ? "operation" : operationProperty,
-                correlation == null || correlation.isBlank() ? CORRELATION_AUTO : correlation,
+                canonicalCorrelation(correlation),
                 wiremockTimeoutSeconds == null ? 10 : wiremockTimeoutSeconds,
                 useRequestReplyToQueue == null || useRequestReplyToQueue);
     }
@@ -135,6 +135,18 @@ public record ResponderConfig(
             throw new IllegalArgumentException("pathTemplate does not make a valid URL path "
                     + "(spaces and '%' must be percent-encoded), got: " + pathTemplate);
         }
+    }
+
+    /**
+     * MSGID → msgId: регистр не важен, но хранится одна форма — иначе повторный PUT с тем же значением
+     * в другом регистре считался бы новой конфигурацией и перезапускал бы респондер (журнал стёрся бы).
+     */
+    private static String canonicalCorrelation(String c) {
+        if (c == null || c.isBlank()) return CORRELATION_AUTO;
+        for (String known : new String[]{CORRELATION_AUTO, CORRELATION_MSG_ID, CORRELATION_CORR_ID}) {
+            if (known.equalsIgnoreCase(c.trim())) return known;
+        }
+        return c; // validate() объяснит, что допустимо
     }
 
     private static void require(String v, String field) {
