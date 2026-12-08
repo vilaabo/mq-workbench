@@ -1,17 +1,23 @@
 package me.waldemar.mqworkbench.mq;
 
+import com.ibm.mq.MQException;
+import com.ibm.mq.constants.MQConstants;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Логика пула на поддельных соединениях и управляемых часах — без брокера. */
@@ -32,10 +38,26 @@ class ConnectionPoolTest {
     private final AtomicInteger opened = new AtomicInteger();
     private final AtomicInteger validations = new AtomicInteger();
     private final List<Conn> closed = new ArrayList<>();
+    /** Не null — подключение не удаётся с этой ошибкой (менеджер недоступен). */
+    private volatile MQException connectFails;
+    /** Не null — подключение ждёт его (таймаут подключения к недоступному адресу). */
+    private volatile CountDownLatch connectHangs;
 
     private ConnectionPool<Conn> pool(int maxIdle) {
         return new ConnectionPool<>(
-                () -> new Conn(opened.incrementAndGet()),
+                () -> {
+                    opened.incrementAndGet();
+                    CountDownLatch hang = connectHangs;
+                    if (hang != null) {
+                        try {
+                            hang.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    if (connectFails != null) throw connectFails;
+                    return new Conn(opened.get());
+                },
                 c -> {
                     validations.incrementAndGet();
                     return c.alive;
@@ -44,7 +66,113 @@ class ConnectionPoolTest {
                     c.closed = true;
                     closed.add(c);
                 },
-                maxIdle, 2_000, 60_000, now::get);
+                maxIdle, 2_000, 60_000, 5_000, now::get);
+    }
+
+    private static MQException hostNotAvailable() {
+        return new MQException(MQConstants.MQCC_FAILED, MQConstants.MQRC_HOST_NOT_AVAILABLE, null);
+    }
+
+    @Test
+    void afterAFailedConnectCallsFailAtOnceForAWhileThenTryAgain() throws Exception {
+        ConnectionPool<Conn> p = pool(8);
+        MQException down = hostNotAvailable();
+        connectFails = down;
+        assertSame(down, assertThrows(MQException.class, p::borrow));
+        assertEquals(1, opened.get());
+
+        now.addAndGet(4_000);
+        assertSame(down, assertThrows(MQException.class, p::borrow), "the same error, without waiting again");
+        assertEquals(1, opened.get(), "no new connect inside the window");
+
+        now.addAndGet(2_000);
+        connectFails = null;           // менеджер вернулся
+        Conn c = p.borrow();
+        assertEquals(2, opened.get(), "after the window one call tries again");
+        p.release(c);
+        assertSame(c, p.borrow(), "and the pool works as before");
+    }
+
+    @Test
+    void readinessCheckConnectsEvenRightAfterAFailureAndLiftsTheFastFail() throws Exception {
+        ConnectionPool<Conn> p = pool(8);
+        connectFails = hostNotAvailable();
+        assertThrows(MQException.class, p::borrow);
+
+        connectFails = null;
+        Conn c = p.borrow(true);
+        assertEquals(2, opened.get());
+        p.discard(c);
+        p.borrow();
+        assertEquals(3, opened.get(), "a successful connect ends the fast-fail window at once");
+    }
+
+    @Test
+    void whileOneCallTriesAgainTheOthersGetTheLastErrorInsteadOfQueueing() throws Exception {
+        ConnectionPool<Conn> p = pool(8);
+        MQException down = hostNotAvailable();
+        connectFails = down;
+        assertThrows(MQException.class, p::borrow);
+        now.addAndGet(6_000);
+
+        connectHangs = new CountDownLatch(1);     // повторная попытка ждёт таймаута подключения
+        CompletableFuture<Conn> retry = CompletableFuture.supplyAsync(() -> {
+            try {
+                return p.borrow();
+            } catch (MQException e) {
+                return null;
+            }
+        });
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (opened.get() < 2 && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertEquals(2, opened.get(), "one call is retrying");
+
+        assertSame(down, assertThrows(MQException.class, p::borrow), "the others do not wait for it");
+        assertEquals(2, opened.get());
+
+        connectHangs.countDown();
+        assertEquals(null, retry.get(5, TimeUnit.SECONDS), "the retry failed too");
+    }
+
+    @Test
+    void callsWaitingForTheFirstConnectGetItsFailureInsteadOfEachTimingOutInTurn() throws Exception {
+        ConnectionPool<Conn> p = pool(8);
+        connectHangs = new CountDownLatch(1);     // первое подключение к недоступному адресу идёт
+        CompletableFuture<MQException> first = CompletableFuture.supplyAsync(() -> borrowError(p));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (opened.get() < 1 && System.nanoTime() < deadline) Thread.onSpinWait();
+        List<CompletableFuture<MQException>> waiting = new ArrayList<>();
+        for (int i = 0; i < 3; i++) waiting.add(CompletableFuture.supplyAsync(() -> borrowError(p)));
+        Thread.sleep(200);                        // они ждут своей очереди подключиться
+
+        MQException down = hostNotAvailable();
+        connectFails = down;
+        connectHangs.countDown();
+        assertSame(down, first.get(5, TimeUnit.SECONDS));
+        for (CompletableFuture<MQException> w : waiting) assertSame(down, w.get(5, TimeUnit.SECONDS));
+        assertEquals(1, opened.get(), "one attempt for all four calls");
+    }
+
+    private static MQException borrowError(ConnectionPool<Conn> p) {
+        try {
+            p.borrow();
+            return null;
+        } catch (MQException e) {
+            return e;
+        }
+    }
+
+    @Test
+    void anIdleConnectionIsStillHandedOutWhileNewConnectsFail() throws Exception {
+        ConnectionPool<Conn> p = pool(8);
+        Conn a = p.borrow();
+        p.release(a);
+        connectFails = hostNotAvailable();
+        Conn first = p.borrow();
+        assertSame(a, first, "a connection already in the pool is handed out");
+        assertThrows(MQException.class, p::borrow, "the pool is empty now: a new connect fails");
+        p.release(first);
+        assertSame(a, p.borrow(), "and the pooled connection is still not refused after the failure");
     }
 
     @Test

@@ -520,6 +520,7 @@ public class Responder implements Runnable {
     }
 
     private static String describe(Exception e) {
+        if (e instanceof MqConnectionFactory.ConnectFailed cf) return cf.explanation();
         if (e instanceof MQException mq) {
             String name = MQConstants.lookup(mq.reasonCode, "MQRC_.*");
             return (name != null ? name : "MQ error") + " (RC=" + mq.reasonCode + ")";

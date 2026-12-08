@@ -128,8 +128,22 @@ class HttpApiTest {
             HttpResponse<String> live = send(app, "GET", "/health/live", null);
             assertEquals(200, live.statusCode());
             assertEquals(BuildInfo.VERSION, JSON.readTree(live.body()).get("version").asText());
-            assertEquals(502, send(app, "GET", "/health/ready", null).statusCode());
+            HttpResponse<String> ready = send(app, "GET", "/health/ready", null);
+            assertEquals(502, ready.statusCode());
+            // по-человечески, без внутренностей клиента MQ: что не так и что проверить
+            JsonNode error = JSON.readTree(ready.body());
+            assertEquals("Queue manager unavailable", error.get("error").asText());
+            assertEquals("MQRC_HOST_NOT_AVAILABLE", error.get("details").asText());
+            String cause = error.get("cause").asText();
+            assertTrue(cause.contains("QM1 at 127.0.0.1:1") && cause.contains("nothing is listening on port 1")
+                    && cause.contains("MQ_PORT") && !cause.contains("AMQ"), cause);
             assertEquals(502, send(app, "GET", "/health", null).statusCode(), "deprecated alias of /health/ready");
+
+            // операции с очередями — тот же ответ, хотя подключение только что не удалось и они его не ждут
+            HttpResponse<String> browse = send(app, "GET", "/queues/DEV.QUEUE.1/messages", null,
+                    "Authorization", "Bearer " + TOKEN);
+            assertEquals(502, browse.statusCode());
+            assertEquals(cause, JSON.readTree(browse.body()).get("cause").asText());
         }
 
         @Test

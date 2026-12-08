@@ -6,6 +6,7 @@ import io.javalin.config.RoutesConfig;
 import io.javalin.http.Context;
 import io.javalin.http.HttpStatus;
 import me.waldemar.mqworkbench.codec.BadInput;
+import me.waldemar.mqworkbench.mq.MqConnectionFactory;
 import me.waldemar.mqworkbench.mq.MqService;
 import me.waldemar.mqworkbench.mq.QueueDirectory;
 import me.waldemar.mqworkbench.responder.ResponderManager;
@@ -38,6 +39,10 @@ final class ErrorMapping {
         app.exception(MqService.CursorNotFound.class, (e, ctx) ->
                 json(ctx, HttpStatus.NOT_FOUND, ErrorResponse.of("Not found", e.getMessage())));
 
+        // раньше MQException: Javalin берёт обработчик ближайшего класса. Сырой текст клиента MQ уже в логе
+        app.exception(MqConnectionFactory.ConnectFailed.class, (e, ctx) -> json(ctx, HttpStatus.BAD_GATEWAY,
+                new ErrorResponse("Queue manager unavailable", reasonName(e.reasonCode), e.completionCode,
+                        e.reasonCode, e.explanation())));
         app.exception(MQException.class, (e, ctx) -> {
             mqError(ctx, e, statusFor(e.reasonCode), e.getCause() == null ? null : e.getCause().getMessage());
             log.warn("{} {}: {} (CC={} RC={})", ctx.method(), ctx.path(), reasonName(e.reasonCode),

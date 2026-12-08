@@ -72,6 +72,18 @@ class AppConfigTest {
     }
 
     @Test
+    void connectTimeoutHasADefaultAndIsChecked() {
+        Path none = dir.resolve("missing.env");
+        assertEquals(10, AppConfig.load(REQUIRED, Map.of(), none).connectTimeoutSeconds());
+        assertEquals(3, AppConfig.load(REQUIRED, Map.of("MQ_CONNECT_TIMEOUT", "3"), none).connectTimeoutSeconds());
+        String[] cli = {"--host=mq", "--port=1414", "--channel=CH", "--qmgr=QM1", "--connect-timeout=30"};
+        assertEquals(30, AppConfig.load(cli, Map.of("MQ_CONNECT_TIMEOUT", "3"), none).connectTimeoutSeconds());
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> AppConfig.load(REQUIRED, Map.of("MQ_CONNECT_TIMEOUT", "0"), none));
+        assertTrue(e.getMessage().contains("between 1 and 300"), e.getMessage());
+    }
+
+    @Test
     void missingRequiredSettingIsReported() {
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> AppConfig.load(new String[]{"--host=mq"}, Map.of(), dir.resolve("missing.env")));

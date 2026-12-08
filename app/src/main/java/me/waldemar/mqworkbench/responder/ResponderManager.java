@@ -248,7 +248,10 @@ public class ResponderManager {
         try {
             probe.check(queue);
         } catch (MQException e) {
-            if (PERMANENT_QUEUE_ERRORS.contains(e.reasonCode)) throw new QueueRejected(queue, e);
+            // 2035 при подключении — учётные данные сервиса, а не права на очередь: очередь не проверить
+            if (!(e instanceof MqConnectionFactory.ConnectFailed) && PERMANENT_QUEUE_ERRORS.contains(e.reasonCode)) {
+                throw new QueueRejected(queue, e);
+            }
             log.warn("Cannot check requestQueue {} now ({}); the responder starts anyway and keeps retrying",
                     queue, MQConstants.lookup(e.reasonCode, "MQRC_.*"));
         } catch (Exception e) {
