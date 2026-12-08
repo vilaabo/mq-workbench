@@ -14,7 +14,8 @@ public record ErrorResponse(
                 + "message: see mqReasonCode), UNAUTHORIZED, CROSS_ORIGIN_REJECTED, MQ_NOT_AUTHORIZED (the "
                 + "service's MQ user lacks authority), NOT_FOUND (no such endpoint), QUEUE_NOT_FOUND, NO_MESSAGE, "
                 + "CURSOR_NOT_FOUND (the 'after' message is gone: browse again from the start), "
-                + "RESPONDER_NOT_FOUND, METHOD_NOT_ALLOWED (see the Allow header), RESPONDER_EXISTS, "
+                + "RESPONDER_NOT_FOUND, METHOD_NOT_ALLOWED (see the Allow header), RESPONDER_EXISTS (409, or 412 for "
+                + "If-None-Match: *), "
                 + "RESPONDER_STOPPING (repeat in a few seconds), QUEUE_UNAVAILABLE (open exclusively, or get/put "
                 + "inhibited), QUEUE_FULL, MESSAGE_TOO_BIG, MQ_ERROR, INTERNAL, QMGR_UNAVAILABLE, "
                 + "COMMAND_SERVER_UNAVAILABLE, RPC_TIMEOUT. New codes may be added.")

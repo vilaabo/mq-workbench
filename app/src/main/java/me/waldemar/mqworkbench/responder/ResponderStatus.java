@@ -1,7 +1,11 @@
 package me.waldemar.mqworkbench.responder;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.javalin.openapi.OpenApiDescription;
+import io.javalin.openapi.OpenApiIgnore;
 import me.waldemar.mqworkbench.mq.Messages;
+
+import java.util.List;
 
 /**
  * Конфигурация респондера плюс живая статистика: то, что отдают эндпоинты /responders.
@@ -17,6 +21,8 @@ public record ResponderStatus(
         String correlation,
         int wiremockTimeoutSeconds,
         boolean useRequestReplyToQueue,
+        String description,
+        String owner,
 
         @OpenApiDescription("STARTING → RUNNING. STUB_UNAVAILABLE — WireMock is unreachable, messages wait in the "
                 + "queue. RECONNECTING — the MQ connection is down or the queue cannot be opened (see lastError). "
@@ -47,5 +53,20 @@ public record ResponderStatus(
         String lastActivityAt,
 
         @OpenApiDescription("When this responder started")
-        String startedAt
-) {}
+        String startedAt,
+
+        @OpenApiDescription("Only in the answer to PUT and POST, when there is something to check: the "
+                + "queue could not be checked now, another responder listens on the same requestQueue, "
+                + "WireMock did not answer. The responder is saved and started anyway")
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        List<String> warnings
+) {
+
+    /** Тот же статус с предупреждениями — для ответа на PUT/POST. */
+    @OpenApiIgnore // метод, а не поле — в схему не входит
+    public ResponderStatus withWarnings(List<String> newWarnings) {
+        return new ResponderStatus(name, requestQueue, replyQueue, wiremockUrl, pathTemplate, operationProperty,
+                correlation, wiremockTimeoutSeconds, useRequestReplyToQueue, description, owner, state, received,
+                replied, silenced, retried, errors, lastError, lastActivityAt, startedAt, List.copyOf(newWarnings));
+    }
+}

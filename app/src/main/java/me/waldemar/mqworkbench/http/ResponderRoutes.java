@@ -14,7 +14,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import me.waldemar.mqworkbench.codec.BadInput;
 import me.waldemar.mqworkbench.codec.DidYouMean;
+import me.waldemar.mqworkbench.codec.HttpCodec;
+import me.waldemar.mqworkbench.mq.Messages;
 import me.waldemar.mqworkbench.responder.JournalEntry;
+import me.waldemar.mqworkbench.responder.JournalEntry.DeliveryOutcome;
 import me.waldemar.mqworkbench.responder.Responder;
 import me.waldemar.mqworkbench.responder.ResponderConfig;
 import me.waldemar.mqworkbench.responder.ResponderManager;
@@ -26,8 +29,11 @@ import java.lang.reflect.RecordComponent;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 /**
@@ -48,7 +54,9 @@ class ResponderRoutes {
     private static final String CONFIG_EXAMPLE = "{\n"
             + "  \"requestQueue\": \"APP.REQUEST.Q\",\n"
             + "  \"replyQueue\": \"APP.REPLY.Q\",\n"
-            + "  \"wiremockUrl\": \"http://localhost:8888\"\n"
+            + "  \"wiremockUrl\": \"http://localhost:8888\",\n"
+            + "  \"description\": \"Order service stub for the checkout tests\",\n"
+            + "  \"owner\": \"team-checkout\"\n"
             + "}";
 
     private final ResponderManager responders;
@@ -70,9 +78,15 @@ class ResponderRoutes {
                     + "GET /responders/{name} can be sent back as is.\n\n"
                     + "`requestQueue` is checked right away: a typo (404), a missing permission (403) or a queue "
                     + "that cannot be read (400) is rejected. If the queue manager is down, the responder starts "
-                    + "anyway and connects when it is back.",
+                    + "anyway and connects when it is back.\n\n"
+                    + "The answer may carry `warnings` — things to check that do not stop the responder: the queue "
+                    + "could not be checked now, another responder listens on the same queue, WireMock did not "
+                    + "answer `GET /__admin/health` within 2 s.\n\n"
+                    + "`If-None-Match: *` creates only: if the name is taken, 412 and nothing changes.",
             tags = "responders",
             pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true),
+            headers = @OpenApiParam(name = "If-None-Match",
+                    description = "`*` — create only; 412 if a responder with this name exists"),
             requestBody = @OpenApiRequestBody(required = true,
                     content = @OpenApiContent(from = ResponderConfig.class, example = CONFIG_EXAMPLE)),
             responses = {
@@ -88,11 +102,18 @@ class ResponderRoutes {
                     @OpenApiResponse(status = "404", description = "requestQueue does not exist",
                             content = @OpenApiContent(from = ErrorResponse.class)),
                     @OpenApiResponse(status = "409", description = "The previous instance is still stopping; "
-                            + "repeat in a few seconds", content = @OpenApiContent(from = ErrorResponse.class))
+                            + "repeat in a few seconds", content = @OpenApiContent(from = ErrorResponse.class)),
+                    @OpenApiResponse(status = "412", description = "`If-None-Match: *` and the name is taken "
+                            + "(RESPONDER_EXISTS)", content = @OpenApiContent(from = ErrorResponse.class))
             })
     void putResponder(Context ctx) {
         Params.allowOnly(ctx);
         String name = ctx.pathParam("name");
+        String ifNoneMatch = ctx.header("If-None-Match");
+        if (ifNoneMatch != null) {
+            createOnly(ctx, name, ifNoneMatch);
+            return;
+        }
         ResponderManager.Upsert result = responders.put(name, configBody(ctx));
         if (result.created()) {
             ctx.header("Location", location(name));
@@ -101,6 +122,30 @@ class ResponderRoutes {
         ctx.json(result.status());
         log.info("RESPONDER '{}' {} via PUT: {} -> {}", name, result.created() ? "created" : "updated or unchanged",
                 result.status().requestQueue(), result.status().wiremockUrl());
+    }
+
+    /** PUT с If-None-Match: * — создать или 412; заменять нельзя. */
+    private void createOnly(Context ctx, String name, String ifNoneMatch) {
+        if (!ifNoneMatch.trim().equals("*")) {
+            throw new BadInput("If-None-Match: only * is supported (create only if the name is free), got: "
+                    + ifNoneMatch);
+        }
+        ResponderStatus status;
+        try {
+            status = responders.createOnly(name, configBody(ctx));
+        } catch (ResponderManager.Conflict e) {
+            if (e.stopping) throw e;
+            ctx.status(HttpStatus.PRECONDITION_FAILED);
+            ctx.json(ErrorResponse.of("Precondition failed", ErrorCode.RESPONDER_EXISTS, "A responder named '"
+                    + name + "' already exists, and If-None-Match: * asks to create only. Nothing was changed; "
+                    + "send the PUT without If-None-Match to replace it"));
+            return;
+        }
+        ctx.header("Location", location(name));
+        ctx.status(HttpStatus.CREATED);
+        ctx.json(status);
+        log.info("RESPONDER '{}' created via PUT If-None-Match: {} -> {}", name, status.requestQueue(),
+                status.wiremockUrl());
     }
 
     @OpenApi(
@@ -219,24 +264,36 @@ class ResponderRoutes {
             description = "The last deliveries, newest first (up to " + Responder.JOURNAL_CAPACITY + " are kept): "
                     + "the request, the WireMock call, the reply that was put, and the outcome. When no stub matches, "
                     + "WireMock answers 404 with a near-miss report — the closest stub and what differed — and it is "
-                    + "in `stub.bodyPreview` of the STUB_ERROR entry.",
+                    + "in `stub.bodyPreview` of the STUB_ERROR entry.\n\n"
+                    + "Filters narrow the journal to one message: `messageId` — the request's MsgId (as returned "
+                    + "by the put), `correlationId` — the CorrelId of the request or of the reply, `outcome` — one "
+                    + "or more outcomes, comma-separated. `limit` applies after the filters.",
             tags = "responders",
             pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true),
-            queryParams = @OpenApiParam(name = "limit", type = Integer.class,
-                    description = "Maximum entries, 1.." + Responder.JOURNAL_CAPACITY + " (default "
-                            + DEFAULT_JOURNAL_LIMIT + ")"),
+            queryParams = {
+                    @OpenApiParam(name = "limit", type = Integer.class,
+                            description = "Maximum entries, 1.." + Responder.JOURNAL_CAPACITY + " (default "
+                                    + DEFAULT_JOURNAL_LIMIT + ")"),
+                    @OpenApiParam(name = "messageId", description = "Only the deliveries of the request with this "
+                            + "MsgId (hex)"),
+                    @OpenApiParam(name = "correlationId", description = "Only deliveries whose request or reply has "
+                            + "this CorrelId (hex)"),
+                    @OpenApiParam(name = "outcome", description = "Only these outcomes, comma-separated, e.g. "
+                            + "`STUB_ERROR,GAVE_UP`")
+            },
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = JournalEntry[].class)),
-                    @OpenApiResponse(status = "400", description = "Invalid limit",
+                    @OpenApiResponse(status = "400", description = "Invalid limit or filter",
                             content = @OpenApiContent(from = ErrorResponse.class)),
                     @OpenApiResponse(status = "404", description = "No responder with that name",
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void responderJournal(Context ctx) {
-        Params.allowOnly(ctx, "limit");
+        Params.allowOnly(ctx, "limit", "messageId", "correlationId", "outcome");
         String name = ctx.pathParam("name");
         int limit = Params.intQuery(ctx, "limit", DEFAULT_JOURNAL_LIMIT, 1, Responder.JOURNAL_CAPACITY);
-        List<JournalEntry> entries = responders.journal(name, limit);
+        List<JournalEntry> entries = responders.journal(name, limit, journalFilter(ctx.queryParam("messageId"),
+                ctx.queryParam("correlationId"), ctx.queryParam("outcome")));
         if (entries == null) {
             notFound(ctx, name);
             return;
@@ -317,6 +374,43 @@ class ResponderRoutes {
 
     private static String location(String name) {
         return "/responders/" + URLEncoder.encode(name, StandardCharsets.UTF_8);
+    }
+
+    /** Фильтр журнала из query-параметров; id сравниваются в нормальной форме (24 байта в hex). */
+    static Predicate<JournalEntry> journalFilter(String messageIdParam, String correlationIdParam, String outcome) {
+        byte[] messageId = blank(messageIdParam) ? null : HttpCodec.parseId(messageIdParam, "messageId");
+        byte[] correlationId = blank(correlationIdParam) ? null : HttpCodec.parseId(correlationIdParam, "correlationId");
+        Set<DeliveryOutcome> outcomes = outcomes(outcome);
+        String msg = messageId == null ? null : Messages.hex(messageId);
+        String corr = correlationId == null ? null : Messages.hex(correlationId);
+        return e -> {
+            if (!outcomes.isEmpty() && !outcomes.contains(e.outcome())) return false;
+            if (msg != null && (e.request() == null || !msg.equalsIgnoreCase(e.request().messageId()))) return false;
+            if (corr == null) return true;
+            return e.request() != null && corr.equalsIgnoreCase(e.request().correlationId())
+                    || e.reply() != null && corr.equalsIgnoreCase(e.reply().correlationId());
+        };
+    }
+
+    private static boolean blank(String s) {
+        return s == null || s.isBlank();
+    }
+
+    static Set<DeliveryOutcome> outcomes(String param) {
+        if (param == null || param.isBlank()) return Set.of();
+        Set<DeliveryOutcome> result = EnumSet.noneOf(DeliveryOutcome.class);
+        List<String> known = Arrays.stream(DeliveryOutcome.values()).map(Enum::name).toList();
+        for (String part : param.split(",")) {
+            String v = part.trim();
+            if (v.isEmpty()) continue;
+            try {
+                result.add(DeliveryOutcome.valueOf(v.toUpperCase(java.util.Locale.ROOT)));
+            } catch (IllegalArgumentException e) {
+                throw new BadInput("outcome: unknown value '" + v + "'." + DidYouMean.hint(v, known)
+                        + " Outcomes: " + String.join(", ", known));
+            }
+        }
+        return result;
     }
 
     private static void notFound(Context ctx, String name) {

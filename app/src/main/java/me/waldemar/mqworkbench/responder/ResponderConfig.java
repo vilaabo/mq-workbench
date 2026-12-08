@@ -49,8 +49,28 @@ public record ResponderConfig(
         Integer wiremockTimeoutSeconds,
 
         @OpenApiDescription("Prefer the request's MQMD ReplyToQ over replyQueue. Default true")
-        Boolean useRequestReplyToQueue
+        Boolean useRequestReplyToQueue,
+
+        @OpenApiDescription("Optional note for people: what this responder stands in for. Up to "
+                + "500 characters")
+        @OpenApiExample("Order service stub for the checkout tests")
+        String description,
+
+        @OpenApiDescription("Optional: who set it up and whom to ask before changing it. Up to 100 characters")
+        @OpenApiExample("team-checkout")
+        String owner
 ) {
+
+    static final int MAX_DESCRIPTION = 500;
+    static final int MAX_OWNER = 100;
+
+    /** Без description и owner — как до их появления. */
+    public ResponderConfig(String name, String requestQueue, String replyQueue, String wiremockUrl,
+                           String pathTemplate, String operationProperty, String correlation,
+                           Integer wiremockTimeoutSeconds, Boolean useRequestReplyToQueue) {
+        this(name, requestQueue, replyQueue, wiremockUrl, pathTemplate, operationProperty, correlation,
+                wiremockTimeoutSeconds, useRequestReplyToQueue, null, null);
+    }
 
     public static final String CORRELATION_AUTO = "auto";
     public static final String CORRELATION_MSG_ID = "msgId";
@@ -60,7 +80,7 @@ public record ResponderConfig(
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public ResponderConfig withName(String newName) {
         return new ResponderConfig(newName, requestQueue, replyQueue, wiremockUrl, pathTemplate, operationProperty,
-                correlation, wiremockTimeoutSeconds, useRequestReplyToQueue);
+                correlation, wiremockTimeoutSeconds, useRequestReplyToQueue, description, owner);
     }
 
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
@@ -76,7 +96,13 @@ public record ResponderConfig(
                 operationProperty == null || operationProperty.isBlank() ? "operation" : operationProperty,
                 canonicalCorrelation(correlation),
                 wiremockTimeoutSeconds == null ? 10 : wiremockTimeoutSeconds,
-                useRequestReplyToQueue == null || useRequestReplyToQueue);
+                useRequestReplyToQueue == null || useRequestReplyToQueue,
+                blankToNull(description),
+                blankToNull(owner));
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s.trim();
     }
 
     /** Бросает IllegalArgumentException с понятным текстом, если конфигурация неполна. */
@@ -111,6 +137,13 @@ public record ResponderConfig(
         if (wiremockTimeoutSeconds != null && (wiremockTimeoutSeconds < 1 || wiremockTimeoutSeconds > 120)) {
             throw new IllegalArgumentException("wiremockTimeoutSeconds must be between 1 and 120, got: "
                     + wiremockTimeoutSeconds);
+        }
+        if (description != null && description.length() > MAX_DESCRIPTION) {
+            throw new IllegalArgumentException("description: at most " + MAX_DESCRIPTION + " characters, got "
+                    + description.length());
+        }
+        if (owner != null && owner.length() > MAX_OWNER) {
+            throw new IllegalArgumentException("owner: at most " + MAX_OWNER + " characters, got " + owner.length());
         }
         if ((replyQueue == null || replyQueue.isBlank()) && Boolean.FALSE.equals(useRequestReplyToQueue)) {
             throw new IllegalArgumentException("Set replyQueue, or leave useRequestReplyToQueue at true so the "

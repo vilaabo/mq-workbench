@@ -29,7 +29,7 @@ public enum ErrorCode {
     RESPONDER_NOT_FOUND,
     /** 405: адрес есть, метода нет; список — в заголовке Allow. */
     METHOD_NOT_ALLOWED,
-    /** 409: респондер с таким именем уже есть (POST /responders). */
+    /** 409 (POST /responders) или 412 (PUT с If-None-Match: *): респондер с таким именем уже есть. */
     RESPONDER_EXISTS,
     /** 409: прежний респондер с этим именем ещё останавливается — повторить через несколько секунд. */
     RESPONDER_STOPPING,

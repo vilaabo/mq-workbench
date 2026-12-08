@@ -93,6 +93,7 @@ public class Responder implements Runnable {
     private final AtomicLong retried = new AtomicLong();
     private final AtomicLong errors = new AtomicLong();
     private final Deque<JournalEntry> journal = new ArrayDeque<>();
+    private final AtomicLong journalSeq = new AtomicLong();
 
     /** MsgId -> число неудачных попыток. Трогает только поток респондера. */
     private final Map<String, Integer> failedAttempts = new LinkedHashMap<>(16, 0.75f, true) {
@@ -158,14 +159,20 @@ public class Responder implements Runnable {
     public ResponderStatus status() {
         return new ResponderStatus(cfg.name(), cfg.requestQueue(), cfg.replyQueue(), cfg.wiremockUrl(),
                 cfg.pathTemplate(), cfg.operationProperty(), cfg.correlation(), cfg.wiremockTimeoutSeconds(),
-                cfg.useRequestReplyToQueue(), state.name(), received.get(), replied.get(), silenced.get(),
-                retried.get(), errors.get(), lastError, lastActivityAt, startedAt);
+                cfg.useRequestReplyToQueue(), cfg.description(), cfg.owner(), state.name(), received.get(),
+                replied.get(), silenced.get(), retried.get(), errors.get(), lastError, lastActivityAt, startedAt,
+                List.of());
     }
 
     /** Последние доставки, новые первыми. */
     List<JournalEntry> journal(int limit) {
+        return journal(limit, e -> true);
+    }
+
+    /** Последние подходящие доставки, новые первыми; limit — после фильтра. */
+    List<JournalEntry> journal(int limit, java.util.function.Predicate<JournalEntry> filter) {
         synchronized (journal) {
-            return journal.stream().limit(limit).toList();
+            return journal.stream().filter(filter).limit(limit).toList();
         }
     }
 
@@ -330,14 +337,15 @@ public class Responder implements Runnable {
                     "Nowhere to reply: the request has no MQMD ReplyToQ and the responder has no replyQueue");
         }
 
-        MQMessage reply;
+        BuiltReply built;
         try {
-            reply = buildReply(request, resp);
+            built = buildReply(request, resp);
         } catch (IOException | RuntimeException e) {
             return dropped(DeliveryOutcome.STUB_ERROR, d, call, "Unusable stub response for operation=" + d.operation
                     + ": " + e.getMessage());
         }
 
+        MQMessage reply = built.message();
         try {
             sender.send(reply, replyQueue, replyQueueManager);
         } catch (MQException e) {
@@ -352,7 +360,10 @@ public class Responder implements Runnable {
         failedAttempts.remove(id);
         replied.incrementAndGet();
         record(DeliveryOutcome.REPLIED, d, call, new JournalReply(replyQueue, emptyToNull(replyQueueManager),
-                Messages.hex(reply.messageId), Messages.hex(reply.correlationId)), null);
+                Messages.hex(reply.messageId), Messages.hex(reply.correlationId),
+                Messages.messageTypeName(reply.messageType),
+                built.properties().isEmpty() ? null : built.properties(), built.bodyLength(),
+                truncate(built.bodyText())), null);
         log.info("[{}] operation={}: replied {} -> {} (corrId={})", cfg.name(), d.operation,
                 cfg.requestQueue(), replyQueue, Messages.hex(reply.correlationId));
         return Disposition.COMMIT;
@@ -392,8 +403,8 @@ public class Responder implements Runnable {
 
     private void record(DeliveryOutcome outcome, int attempt, String operation, JournalRequest request,
                         JournalStubCall call, JournalReply reply, String error) {
-        JournalEntry entry = new JournalEntry(Instant.now().toString(), outcome, attempt, operation,
-                request, call, reply, error);
+        JournalEntry entry = new JournalEntry(journalSeq.incrementAndGet(), Instant.now().toString(), outcome,
+                attempt, operation, request, call, reply, error);
         synchronized (journal) {
             journal.addFirst(entry);
             while (journal.size() > JOURNAL_CAPACITY) journal.removeLast();
@@ -436,7 +447,10 @@ public class Responder implements Runnable {
      * MQMD Report-флаги запроса, как MQReply в IIB/ACE); X-MQ-Correlation-Id/X-MQ-Message-Id от стаба её
      * перекрывают — для негативных сценариев. Тип по умолчанию — REPLY.
      */
-    private MQMessage buildReply(StoredMessage request, HttpResponse<byte[]> resp) throws IOException {
+    /** Ответ и то, что о нём нужно журналу: MQMessage после сборки обратно не разбирается. */
+    private record BuiltReply(MQMessage message, Map<String, String> properties, int bodyLength, String bodyText) {}
+
+    private BuiltReply buildReply(StoredMessage request, HttpResponse<byte[]> resp) throws IOException {
         Map<String, String> headers = new LinkedHashMap<>();
         resp.headers().map().forEach((name, values) -> {
             if (!values.isEmpty()) headers.put(name, values.get(0));
@@ -464,7 +478,14 @@ public class Responder implements Runnable {
                 stub.correlationId() != null ? stub.correlationId() : correlId,
                 stub.replyToQueue(), stub.replyToQueueManager(), stub.priority(), stub.persistence(),
                 stub.expiry(), stub.usrProperties());
-        return Messages.build(body, opts);
+        MQMessage message = Messages.build(body, opts);
+        // при RFH2 в MQMD — кодировка заголовка, а не тела: берём ту, с которой тело собрано
+        boolean binary = "NONE".equalsIgnoreCase(opts.bodyFormat() == null ? "" : opts.bodyFormat().trim());
+        String text = binary ? null : Messages.tryDecodeText(body,
+                opts.characterSet() != null ? opts.characterSet() : 1208, message.encoding);
+        Map<String, String> properties = opts.usrProperties() == null ? Map.of()
+                : new LinkedHashMap<>(opts.usrProperties());
+        return new BuiltReply(message, properties, body.length, text);
     }
 
     private static void putReply(MQQueueManager qMgr, MQMessage reply, String queue, String queueManager)

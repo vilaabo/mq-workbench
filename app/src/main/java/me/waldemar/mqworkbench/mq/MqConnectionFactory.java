@@ -71,7 +71,7 @@ public class MqConnectionFactory {
 
         private final String explanation;
 
-        ConnectFailed(MQException e, String explanation) {
+        public ConnectFailed(MQException e, String explanation) {
             super(e.completionCode, e.reasonCode, e.exceptionSource, e);
             this.explanation = explanation;
         }

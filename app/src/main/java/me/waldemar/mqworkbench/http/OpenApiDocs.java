@@ -170,6 +170,7 @@ final class OpenApiDocs {
             Map.entry("correlationId", HEX_ID_INPUT),
             Map.entry("messageId", "{\"type\":\"string\",\"pattern\":\"^(next|(ID:)?[0-9A-Fa-f]{1,48})$\"}"),
             Map.entry("listQueues.name", STRING),
+            Map.entry("getResponderJournal.messageId", HEX_ID_INPUT),
             // имя респондера в пути
             Map.entry("name", "{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$\"}"));
 

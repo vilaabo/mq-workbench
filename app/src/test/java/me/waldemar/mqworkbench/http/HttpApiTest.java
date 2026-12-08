@@ -573,6 +573,38 @@ class HttpApiTest {
             send(app, "DELETE", "/responders/roundtrip", null);
         }
 
+        @Test
+        void responderPutWarnsAndCanBeCreateOnly() throws Exception {
+            String body = "{\"requestQueue\":\"Q\",\"replyQueue\":\"R\",\"wiremockUrl\":\"http://127.0.0.1:1\","
+                    + "\"owner\":\"team-checkout\"}";
+            HttpResponse<String> created = send(app, "PUT", "/responders/warned", body,
+                    "Content-Type", "application/json", "If-None-Match", "*");
+            assertEquals(201, created.statusCode(), created.body());
+            JsonNode status = JSON.readTree(created.body());
+            assertEquals("team-checkout", status.get("owner").asText());
+            // MQ и WireMock здесь недоступны: респондер создан, но ответ говорит, что проверить
+            String warnings = status.get("warnings").toString();
+            assertTrue(warnings.contains("could not be checked now") && warnings.contains("WireMock at "
+                    + "http://127.0.0.1:1 did not answer (connection refused)"), warnings);
+            assertTrue(JSON.readTree(send(app, "GET", "/responders/warned", null).body()).path("warnings")
+                    .isMissingNode(), "GET has no warnings");
+
+            HttpResponse<String> again = send(app, "PUT", "/responders/warned", body.replace("\"Q\"", "\"Q2\""),
+                    "Content-Type", "application/json", "If-None-Match", "*");
+            assertEquals(412, again.statusCode(), again.body());
+            assertEquals("RESPONDER_EXISTS", code(again));
+            assertEquals("Q", JSON.readTree(send(app, "GET", "/responders/warned", null).body())
+                    .get("requestQueue").asText(), "nothing changed");
+            assertEquals(400, send(app, "PUT", "/responders/warned", body, "Content-Type", "application/json",
+                    "If-None-Match", "\"abc\"").statusCode(), "only * is supported");
+
+            HttpResponse<String> typo = send(app, "GET", "/responders/warned/journal?outcome=REPLYED", null);
+            assertHint(typo, "REPLIED");
+            assertEquals("[ ]", send(app, "GET", "/responders/warned/journal?outcome=replied,gave_up&messageId=AB",
+                    null).body().trim());
+            send(app, "DELETE", "/responders/warned", null);
+        }
+
         private void assertHint(HttpResponse<String> r, String suggestion) throws Exception {
             assertEquals(400, r.statusCode(), r.body());
             String details = JSON.readTree(r.body()).get("details").asText();

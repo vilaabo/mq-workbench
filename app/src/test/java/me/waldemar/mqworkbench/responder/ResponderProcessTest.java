@@ -159,6 +159,11 @@ class ResponderProcessTest {
         assertEquals("CLIENT.REPLY.Q", e.reply().queue());
         assertEquals("CreateOrder", e.operation());
         assertEquals("{\"orderId\":42}", e.request().bodyPreview());
+        // в журнале — и что ушло в ответ: тело и свойства, которые поставил стаб
+        assertEquals("{\"result\":\"approved\"}", e.reply().bodyPreview());
+        assertEquals(Map.of("operation", "CreateOrderResponse"), e.reply().properties());
+        assertEquals("REPLY", e.reply().messageType());
+        assertEquals(1, e.seq());
     }
 
     @Test
