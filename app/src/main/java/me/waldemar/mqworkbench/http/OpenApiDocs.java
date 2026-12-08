@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import me.waldemar.mqworkbench.config.AppConfig;
+
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -74,9 +76,9 @@ final class OpenApiDocs {
 
     private static final String STRING = "{\"type\":\"string\"}";
     private static final String INTEGER = "{\"type\":\"integer\"}";
-    /** MsgId/CorrelId в hex: до 24 байт. */
-    static final String HEX_ID = "^[0-9A-Fa-f]{1,48}$";
-    private static final String HEX_ID_SCHEMA = "{\"type\":\"string\",\"pattern\":\"" + HEX_ID + "\"}";
+    /** MsgId/CorrelId в hex: до 24 байт; на входе принимается и JMS-префикс ID:. */
+    private static final String HEX_ID_SCHEMA = "{\"type\":\"string\",\"pattern\":\"^[0-9A-Fa-f]{1,48}$\"}";
+    private static final String HEX_ID_INPUT = "{\"type\":\"string\",\"pattern\":\"^(ID:)?[0-9A-Fa-f]{1,48}$\"}";
 
     /**
      * Заголовки, которые принимает отправка сообщения (POST /queues/{queue}/messages и /rpc). Без примеров:
@@ -89,16 +91,20 @@ final class OpenApiDocs {
                     "Body format, up to 8 characters, e.g. MQSTR (default) or NONE for binary"),
             new HeaderDoc("X-MQ-Character-Set", INTEGER, "Body CCSID (default 1208 = UTF-8)"),
             new HeaderDoc("X-MQ-Encoding", INTEGER, "MQMD Encoding (default: native)"),
-            new HeaderDoc("X-MQ-Message-Id", HEX_ID_SCHEMA, "Hex, up to 48 characters; MQ generates one when omitted"),
-            new HeaderDoc("X-MQ-Correlation-Id", HEX_ID_SCHEMA, "Hex, up to 48 characters"),
+            new HeaderDoc("X-MQ-Message-Id", HEX_ID_INPUT, "Hex, up to 48 characters (a JMS-style `ID:` prefix "
+                    + "is accepted); MQ generates one when omitted"),
+            new HeaderDoc("X-MQ-Correlation-Id", HEX_ID_INPUT, "Hex, up to 48 characters (a JMS-style `ID:` prefix "
+                    + "is accepted)"),
             new HeaderDoc("X-MQ-Reply-To-Queue", STRING, "MQMD ReplyToQ; MQ requires it for REQUEST"),
             new HeaderDoc("X-MQ-Reply-To-Queue-Manager", STRING, "MQMD ReplyToQMgr"),
             new HeaderDoc("X-MQ-Priority", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}",
                     "0–9 (default: queue default)"),
-            new HeaderDoc("X-MQ-Persistence", "{\"type\":\"integer\",\"enum\":[0,1,2]}",
-                    "0 not persistent, 1 persistent, 2 queue default"),
-            new HeaderDoc("X-MQ-Expiry", "{\"type\":\"integer\",\"minimum\":-1}",
-                    "Tenths of a second; -1 = unlimited (default)"),
+            new HeaderDoc("X-MQ-Persistence",
+                    "{\"type\":\"string\",\"enum\":[\"NOT_PERSISTENT\",\"PERSISTENT\",\"AS_Q_DEF\",\"0\",\"1\",\"2\"]}",
+                    "NOT_PERSISTENT (0), PERSISTENT (1) or AS_Q_DEF (2, the queue default; default)"),
+            new HeaderDoc("X-MQ-Expiry", STRING,
+                    "How long the message lives: tenths of a second as in MQMD (300 = 30 s), or with a unit — "
+                            + "`500ms`, `30s`, `5m`, `1h`; `-1` or `unlimited` (default)"),
             new HeaderDoc("X-MQ-Properties", STRING,
                     "RFH2 properties as one JSON object, e.g. `{\"operation\":\"CreateOrder\"}`; dotted keys go to "
                             + "their own folder (jms.Dst). Wins over X-MQ-Usr-<name> / X-MQ-Prop-<folder.name> "
@@ -160,9 +166,9 @@ final class OpenApiDocs {
             Map.entry("correlation", "{\"type\":\"string\",\"enum\":[\"msgId\",\"corrId\"],\"default\":\"msgId\"}"),
             Map.entry("includeSystem", "{\"type\":\"boolean\",\"default\":false}"),
             Map.entry("raw", "{\"type\":\"boolean\",\"default\":false}"),
-            Map.entry("after", HEX_ID_SCHEMA),
-            Map.entry("correlationId", HEX_ID_SCHEMA),
-            Map.entry("messageId", "{\"type\":\"string\",\"pattern\":\"^(next|[0-9A-Fa-f]{1,48})$\"}"),
+            Map.entry("after", HEX_ID_INPUT),
+            Map.entry("correlationId", HEX_ID_INPUT),
+            Map.entry("messageId", "{\"type\":\"string\",\"pattern\":\"^(next|(ID:)?[0-9A-Fa-f]{1,48})$\"}"),
             Map.entry("listQueues.name", STRING),
             // имя респондера в пути
             Map.entry("name", "{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$\"}"));
@@ -204,9 +210,11 @@ final class OpenApiDocs {
 
     private OpenApiDocs() {}
 
-    static String description(boolean tokenRequired) {
+    static String description(AppConfig cfg, boolean tokenRequired) {
         String base = "HTTP workbench for IBM MQ: manual queue work and WireMock-backed responders that stand in "
                 + "for MQ integrations.\n\n"
+                + "**This instance works with queue manager `" + cfg.qmgr() + "` at `" + cfg.host() + ":"
+                + cfg.port() + "`, channel `" + cfg.channel() + "`.**\n\n"
                 + "Message body = HTTP body; MQMD and RFH2 metadata = `X-MQ-*` headers.\n\n";
         if (tokenRequired) {
             return base + "**Authentication:** every call except the health checks and this documentation needs "

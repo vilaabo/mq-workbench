@@ -169,11 +169,7 @@ public final class HttpCodec {
         if (priority != null && (priority < 0 || priority > 9)) {
             throw new BadInput("X-MQ-Priority must be between 0 and 9, got: " + priority);
         }
-        Integer persistence = headerInt(headers, "X-MQ-Persistence");
-        if (persistence != null && (persistence < 0 || persistence > 2)) {
-            throw new BadInput("X-MQ-Persistence must be 0 (not persistent), 1 (persistent) "
-                    + "or 2 (queue default), got: " + persistence);
-        }
+        Integer persistence = parsePersistence(headers.get("X-MQ-Persistence"));
 
         return new PutOptions(
                 parseMessageType(headers.get("X-MQ-Message-Type")),
@@ -186,8 +182,70 @@ public final class HttpCodec {
                 objectName(headers, encoded, "X-MQ-Reply-To-Queue-Manager"),
                 priority,
                 persistence,
-                headerInt(headers, "X-MQ-Expiry"),
+                parseExpiry(headers.get("X-MQ-Expiry")),
                 props);
+    }
+
+    private static final java.util.regex.Pattern EXPIRY = java.util.regex.Pattern.compile("(-?\\d+)\\s*(ms|s|m|h)?");
+
+    /** 0/1/2 или имя: NOT_PERSISTENT, PERSISTENT, AS_Q_DEF (с префиксом MQPER_ тоже). */
+    static Integer parsePersistence(String s) {
+        if (s == null || s.isBlank()) return null;
+        String v = s.trim().toUpperCase(Locale.ROOT);
+        if (v.startsWith("MQPER_")) v = v.substring("MQPER_".length());
+        Integer persistence = switch (v) {
+            case "0", "NOT_PERSISTENT", "NON_PERSISTENT" -> 0;
+            case "1", "PERSISTENT" -> 1;
+            case "2", "AS_Q_DEF", "PERSISTENCE_AS_Q_DEF" -> 2;
+            default -> null;
+        };
+        if (persistence == null) {
+            throw new BadInput("X-MQ-Persistence must be NOT_PERSISTENT (0), PERSISTENT (1) or AS_Q_DEF "
+                    + "(2, the queue default), got: " + s);
+        }
+        return persistence;
+    }
+
+    /**
+     * Срок жизни в десятых долях секунды, как MQMD Expiry, или с единицей: 500ms, 30s, 5m, 1h; -1 или
+     * unlimited — бессрочно.
+     */
+    static Integer parseExpiry(String s) {
+        if (s == null || s.isBlank()) return null;
+        String v = s.trim().toLowerCase(Locale.ROOT);
+        if (v.equals("unlimited")) return -1;
+        java.util.regex.Matcher m = EXPIRY.matcher(v);
+        if (!m.matches()) {
+            throw new BadInput("X-MQ-Expiry must be tenths of a second (300 = 30 s), a duration like 500ms, 30s, "
+                    + "5m or 1h, or -1 / unlimited, got: " + s);
+        }
+        long n;
+        try {
+            n = Long.parseLong(m.group(1));
+        } catch (NumberFormatException e) {
+            throw new BadInput("X-MQ-Expiry is too large: " + s);
+        }
+        String unit = m.group(2);
+        if (unit != null && n <= 0) {
+            throw new BadInput("X-MQ-Expiry with a unit must be positive, got: " + s + " (use -1 for unlimited)");
+        }
+        long tenths = unit == null ? n : switch (unit) {
+            case "ms" -> {
+                if (n % 100 != 0) {
+                    throw new BadInput("X-MQ-Expiry: MQ counts expiry in tenths of a second, so " + s
+                            + " cannot be set exactly; use a multiple of 100ms");
+                }
+                yield n / 100;
+            }
+            case "s" -> n * 10;
+            case "m" -> n * 600;
+            default -> n * 36_000;
+        };
+        if (tenths > Integer.MAX_VALUE || tenths < -1) {
+            throw new BadInput("X-MQ-Expiry must be -1 (unlimited) or 0.." + Integer.MAX_VALUE
+                    + " tenths of a second, got: " + s);
+        }
+        return (int) tenths;
     }
 
     /**
@@ -279,7 +337,7 @@ public final class HttpCodec {
 
     /** MsgId/CorrelId из пути или параметра: hex до 48 символов, дополняется нулями до 24 байт. */
     public static byte[] parseId(String s, String what) {
-        String trimmed = s == null ? "" : s.trim();
+        String trimmed = withoutIdPrefix(s == null ? "" : s.trim());
         if (trimmed.isEmpty()) throw new BadInput(what + " must not be empty");
         if (trimmed.length() > MAX_ID_HEX_CHARS) {
             throw new BadInput(what + ": at most " + MAX_ID_HEX_CHARS + " hex characters (24 bytes), got "
@@ -294,6 +352,11 @@ public final class HttpCodec {
         }
         requireNonZeroId(id, what);
         return id;
+    }
+
+    /** JMS пишет идентификаторы как ID:414d51…: префикс принимается, чтобы id можно было скопировать из лога. */
+    static String withoutIdPrefix(String id) {
+        return id.regionMatches(true, 0, "ID:", 0, 3) ? id.substring(3) : id;
     }
 
     /**
@@ -477,7 +540,7 @@ public final class HttpCodec {
     private static byte[] headerHex(Map<String, String> headers, String name) {
         String s = headers.get(name);
         if (s == null || s.isBlank()) return null;
-        String trimmed = s.trim();
+        String trimmed = withoutIdPrefix(s.trim());
         if (trimmed.length() > MAX_ID_HEX_CHARS) {
             // молча обрезать нельзя: клиент получил бы 201 с идентификатором, о котором не просил
             throw new BadInput(name + ": at most " + MAX_ID_HEX_CHARS + " hex characters (24 bytes), got "

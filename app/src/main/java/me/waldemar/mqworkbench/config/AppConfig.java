@@ -29,6 +29,30 @@ public record AppConfig(
         int connectTimeoutSeconds
 ) {
 
+    /** Справка для --help и для ошибки в настройках: все настройки, их переменные окружения и умолчания. */
+    public static String usage() {
+        return """
+                Usage: java -jar mq-workbench.jar --host=HOST --port=PORT --channel=CHANNEL --qmgr=QMGR [options]
+
+                Queue manager (required):
+                  --host             MQ_HOST              listener host
+                  --port             MQ_PORT              listener port, e.g. 1414
+                  --channel          MQ_CHANNEL           server-connection channel, e.g. DEV.APP.SVRCONN
+                  --qmgr             MQ_QMGR              queue manager name
+                Optional:
+                  --user             MQ_USER              MQ user; enables MQCSP authentication
+                  --password         MQ_PASSWORD          its password
+                  --connect-timeout  MQ_CONNECT_TIMEOUT   seconds to wait for the queue manager (default 10)
+                  --api-port         API_PORT             HTTP port (default 8080)
+                  --api-token        API_TOKEN            require "Authorization: Bearer <token>"; set it on shared hosts
+                  --responders       RESPONDERS_FILE      JSON file that keeps responders across restarts
+
+                Every option can also come from its environment variable or from a .env file in the working
+                directory; the command line wins over the environment, the environment over .env.
+                Swagger UI: http://localhost:<api-port>/swagger
+                """;
+    }
+
     public static final int DEFAULT_CONNECT_TIMEOUT_SECONDS = 10;
 
     /** Без таймаута подключения — значение по умолчанию (тесты и прежние вызовы). */

@@ -89,8 +89,15 @@ final class ApiSecurity {
         if (!a.regionMatches(true, 0, "Bearer ", 0, 7)) {
             return "Authorization must use the Bearer scheme: 'Authorization: Bearer <API_TOKEN>'";
         }
-        byte[] presented = sha256(a.substring(7).trim());
-        return MessageDigest.isEqual(tokenDigest, presented) ? null : "Invalid API token";
+        String token = a.substring(7).trim();
+        if (MessageDigest.isEqual(tokenDigest, sha256(token))) return null;
+        // Swagger UI сам дописывает «Bearer»: вставленное «Bearer abc» уходит как «Bearer Bearer abc»
+        if (token.regionMatches(true, 0, "Bearer ", 0, 7)
+                && MessageDigest.isEqual(tokenDigest, sha256(token.substring(7).trim()))) {
+            return "Invalid API token: it starts with the word Bearer twice. Paste only the token "
+                    + "(in Swagger UI's Authorize too: it adds 'Bearer ' itself)";
+        }
+        return "Invalid API token";
     }
 
     /**

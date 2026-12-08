@@ -72,6 +72,17 @@ class AppConfigTest {
     }
 
     @Test
+    void usageListsEveryOptionWithItsVariable() {
+        String usage = AppConfig.usage();
+        for (String option : new String[]{"--host", "MQ_HOST", "--port", "MQ_PORT", "--channel", "MQ_CHANNEL",
+                "--qmgr", "MQ_QMGR", "--user", "MQ_USER", "--password", "MQ_PASSWORD", "--connect-timeout",
+                "MQ_CONNECT_TIMEOUT", "--api-port", "API_PORT", "--api-token", "API_TOKEN", "--responders",
+                "RESPONDERS_FILE"}) {
+            assertTrue(usage.contains(option), option);
+        }
+    }
+
+    @Test
     void connectTimeoutHasADefaultAndIsChecked() {
         Path none = dir.resolve("missing.env");
         assertEquals(10, AppConfig.load(REQUIRED, Map.of(), none).connectTimeoutSeconds());

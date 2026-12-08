@@ -78,7 +78,7 @@ public final class HttpApp {
                             schema.info(info -> info
                                     .title("mq-workbench")
                                     .version(BuildInfo.VERSION)
-                                    .description(OpenApiDocs.description(tokenRequired))
+                                    .description(OpenApiDocs.description(cfg, tokenRequired))
                                     .withLicense(license -> license.name("MIT").url("https://opensource.org/licenses/MIT")));
                             // относительный адрес: «Try it out» идёт туда же, откуда открыт Swagger UI,
                             // а не на localhost машины, где открыт браузер
@@ -93,7 +93,8 @@ public final class HttpApp {
                     .withDocumentationPath("/openapi.json")
                     .withUiPath("/swagger")
                     .withRoles(ApiSecurity.Access.PUBLIC)
-                    .withTitle("mq-workbench API")
+                    // в заголовке вкладки — стенд: несколько открытых Swagger UI не перепутать
+                    .withTitle("mq-workbench — " + cfg.qmgr() + " at " + cfg.host() + ":" + cfg.port())
                     .withVersion(OpenApiDocs.SWAGGER_UI_VERSION)
                     // разделы в порядке из спецификации (очереди, респондеры, сервис), а не по алфавиту.
                     // Значение вставляется в JS страницы как есть (дефолт — "'alpha'" с кавычками),
@@ -148,7 +149,7 @@ public final class HttpApp {
                     content = @OpenApiContent(from = LiveResponse.class)))
     private void live(Context ctx) {
         Params.allowOnly(ctx);
-        ctx.json(new LiveResponse("ok", BuildInfo.VERSION));
+        ctx.json(new LiveResponse("ok", cfg.qmgr(), cfg.host() + ":" + cfg.port(), BuildInfo.VERSION));
     }
 
     @OpenApi(
@@ -187,6 +188,10 @@ public final class HttpApp {
 
     public record LiveResponse(
             String status,
+            @OpenApiDescription("Queue manager this instance works with — which stand you are on")
+            String qmgr,
+            @OpenApiDescription("host:port of the queue manager listener")
+            String host,
             @OpenApiDescription("Service version")
             String version) {}
 

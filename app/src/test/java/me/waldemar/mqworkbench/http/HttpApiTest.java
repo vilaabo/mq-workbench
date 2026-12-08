@@ -136,7 +136,13 @@ class HttpApiTest {
             // MQ недоступен: сервис жив (liveness 200 — перезапуск не поможет), но не готов (502), и не 401
             HttpResponse<String> live = send(app, "GET", "/health/live", null);
             assertEquals(200, live.statusCode());
-            assertEquals(BuildInfo.VERSION, JSON.readTree(live.body()).get("version").asText());
+            JsonNode liveBody = JSON.readTree(live.body());
+            assertEquals(BuildInfo.VERSION, liveBody.get("version").asText());
+            // на каком я стенде — и без MQ
+            assertEquals("QM1", liveBody.get("qmgr").asText());
+            assertEquals("127.0.0.1:1", liveBody.get("host").asText());
+            assertTrue(ui.body().contains("<title>mq-workbench — QM1 at 127.0.0.1:1</title>"), "the stand in the tab title");
+            assertTrue(spec(app).at("/info/description").asText().contains("queue manager `QM1` at `127.0.0.1:1`"));
             HttpResponse<String> ready = send(app, "GET", "/health/ready", null);
             assertEquals(502, ready.statusCode());
             // по-человечески, без внутренностей клиента MQ: что не так и что проверить

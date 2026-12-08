@@ -12,6 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 
 /**
  * Точка входа: конфигурация → компоненты → HTTP. Сам ничего не делает, только собирает:
@@ -31,17 +32,18 @@ public final class MqWorkbench {
     private MqWorkbench() {}
 
     public static void main(String[] args) {
+        if (Arrays.asList(args).contains("--help") || Arrays.asList(args).contains("-h")) {
+            System.out.print(AppConfig.usage());
+            System.exit(0);
+            return;
+        }
         AppConfig cfg;
         try {
             cfg = AppConfig.load(args);
         } catch (IllegalArgumentException e) {
             System.err.println(e.getMessage());
-            System.err.println("Usage: --host=... --port=... --channel=... --qmgr=... "
-                    + "[--user=... --password=... --api-port=8080 --api-token=... --responders=file.json "
-                    + "--connect-timeout=10]");
-            System.err.println("The same settings are read from MQ_HOST/MQ_PORT/MQ_CHANNEL/MQ_QMGR/MQ_USER/"
-                    + "MQ_PASSWORD/API_PORT/API_TOKEN/RESPONDERS_FILE/MQ_CONNECT_TIMEOUT and from a .env file "
-                    + "in the working directory.");
+            System.err.println();
+            System.err.print(AppConfig.usage());
             System.exit(2);
             return;
         }

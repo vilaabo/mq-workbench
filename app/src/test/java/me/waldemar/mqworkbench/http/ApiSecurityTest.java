@@ -2,6 +2,7 @@ package me.waldemar.mqworkbench.http;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -33,6 +34,11 @@ class ApiSecurityTest {
         assertNotNull(withToken.tokenProblem("Bearer s3cret-team-token-and-more"));
         assertNotNull(withToken.tokenProblem("Basic czNjcmV0LXRlYW0tdG9rZW4="));
         assertNotNull(withToken.tokenProblem("s3cret-team-token"));
+        // токен вставлен в Swagger UI вместе со словом Bearer
+        String twice = withToken.tokenProblem("Bearer Bearer s3cret-team-token");
+        assertTrue(twice.contains("Bearer twice") && !twice.contains("s3cret"), twice);
+        assertEquals("Invalid API token", withToken.tokenProblem("Bearer Bearer wrong"),
+                "the hint only when the rest is the right token");
     }
 
     @Test
