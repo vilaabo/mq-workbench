@@ -62,6 +62,8 @@ public final class HttpApp {
             // без этого /queues/{q}/messages/ (пустой messageId) матчится на коллекцию,
             // и DELETE с оборванным id очистил бы всю очередь вместо 404
             config.router.ignoreTrailingSlashes = false;
+            // POST на адрес, где есть только GET, — 405 с заголовком Allow, а не 404 «нет такого адреса»
+            config.http.prefer405over404 = true;
             config.http.maxRequestSize = 32L * 1024 * 1024;
             config.jetty.modifyHttpConfiguration(http -> http.setResponseHeaderSize(RESPONSE_HEADER_SIZE));
             config.jsonMapper(new JavalinJackson().updateMapper(m -> m
@@ -108,6 +110,8 @@ public final class HttpApp {
     private void routes(RoutesConfig routes, QueueRoutes q, ResponderRoutes r) {
         routes.beforeMatched(security::check);
 
+        // корень открыт в браузере — показать документацию, а не 404
+        routes.get("/", ctx -> ctx.redirect("/swagger"), ApiSecurity.Access.PUBLIC);
         routes.get("/health/live", this::live, ApiSecurity.Access.PUBLIC);
         routes.get("/health/ready", this::ready, ApiSecurity.Access.PUBLIC);
         routes.get("/health", this::legacyHealth, ApiSecurity.Access.PUBLIC);

@@ -320,6 +320,6 @@ class ResponderRoutes {
 
     private static void notFound(Context ctx, String name) {
         ctx.status(HttpStatus.NOT_FOUND);
-        ctx.json(ErrorResponse.of("Not found", "No responder named '" + name + "'"));
+        ctx.json(ErrorResponse.of("Not found", ErrorCode.RESPONDER_NOT_FOUND, "No responder named '" + name + "'"));
     }
 }

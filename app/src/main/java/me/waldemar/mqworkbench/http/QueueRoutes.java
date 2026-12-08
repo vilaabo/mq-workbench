@@ -341,7 +341,8 @@ class QueueRoutes {
         } catch (MQException e) {
             if (e.reasonCode != MQConstants.MQRC_NO_MSG_AVAILABLE) throw e;
             ctx.status(HttpStatus.NOT_FOUND);
-            ctx.json(new ErrorResponse("Not found", "MQRC_NO_MSG_AVAILABLE", e.completionCode, e.reasonCode,
+            ctx.json(new ErrorResponse("Not found", ErrorCode.NO_MESSAGE, "MQRC_NO_MSG_AVAILABLE",
+                    e.completionCode, e.reasonCode,
                     "No message" + (messageId == null ? "" : " with MsgId=" + Messages.hex(messageId))
                             + (correlationId == null ? "" : " with CorrelId=" + Messages.hex(correlationId))
                             + " on " + queue + (wait > 0 ? " within " + wait + " s" : "")));
@@ -446,7 +447,7 @@ class QueueRoutes {
         if (r.reply() == null) {
             ctx.header("X-MQ-Correlation-Id", Messages.hex(r.correlationUsed()));
             ctx.status(HttpStatus.GATEWAY_TIMEOUT);
-            ctx.json(ErrorResponse.of("RPC timeout", "No reply with CorrelId=" + Messages.hex(r.correlationUsed())
+            ctx.json(ErrorResponse.of("RPC timeout", ErrorCode.RPC_TIMEOUT, "No reply with CorrelId=" + Messages.hex(r.correlationUsed())
                     + " arrived on " + replyQueue + " within " + timeout + " s; the request is on " + requestQueue
                     + " with MsgId=" + Messages.hex(r.requestMessageId())));
             log.info("RPC {} -> {}: timed out after {} s", requestQueue, replyQueue, timeout);

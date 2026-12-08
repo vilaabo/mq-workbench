@@ -20,6 +20,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -54,7 +55,11 @@ class HttpApiTest {
         return HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString());
     }
 
-    static JsonNode spec(Javalin app) throws Exception {
+    static String code(HttpResponse<String> r) throws Exception {
+        return JSON.readTree(r.body()).path("code").asText(null);
+    }
+
+        static JsonNode spec(Javalin app) throws Exception {
         HttpResponse<String> r = send(app, "GET", "/openapi.json", null);
         assertEquals(200, r.statusCode(), r.body());
         return JSON.readTree(r.body());
@@ -82,6 +87,8 @@ class HttpApiTest {
             assertEquals(401, none.statusCode());
             assertTrue(none.headers().firstValue("WWW-Authenticate").orElse("").startsWith("Bearer"));
             assertEquals("Unauthorized", JSON.readTree(none.body()).get("error").asText());
+            assertEquals("UNAUTHORIZED", code(none));
+            assertEquals(404, send(app, "GET", "/nope", null).statusCode(), "no such address — with or without a token");
 
             assertEquals(401, send(app, "GET", "/responders", null, "Authorization", "Bearer nope").statusCode());
 
@@ -281,6 +288,55 @@ class HttpApiTest {
         @AfterAll
         void stop() {
             app.stop();
+        }
+
+        @Test
+        void errorsCarryAStableCode() throws Exception {
+            assertEquals("INVALID_PARAMETER", code(send(app, "GET", "/queues/Q/messages?limit=abc", null)));
+            assertEquals("UNKNOWN_PARAMETER", code(send(app, "GET", "/queues/Q/messages?limt=1", null)));
+            assertEquals("UNKNOWN_PARAMETER", code(send(app, "POST", "/queues/Q/messages", "x",
+                    "X-MQ-ReplyToQ", "R")));
+            assertEquals("INVALID_PARAMETER", code(send(app, "PUT", "/responders/x", "{\"requestQueue\":\"Q\"}",
+                    "Content-Type", "application/json")), "validation of the responder config");
+            assertEquals("RESPONDER_NOT_FOUND", code(send(app, "GET", "/responders/nope", null)));
+            assertEquals("QMGR_UNAVAILABLE", code(send(app, "GET", "/queues/Q", null)));
+
+            // в спецификации — перечисление, чтобы генераторы клиентов получили enum
+            JsonNode spec = spec(app);
+            JsonNode property = spec.at("/components/schemas/ErrorResponse/properties/code");
+            // поле с описанием: ссылка обёрнута в allOf (см. OpenApiDocs)
+            JsonNode schema = spec.at(property.at("/allOf/0/$ref").asText().substring(1));
+            List<String> codes = new ArrayList<>();
+            schema.get("enum").forEach(c -> codes.add(c.asText()));
+            assertEquals(Arrays.stream(ErrorCode.values()).map(Enum::name).toList(), codes);
+        }
+
+        @Test
+        void unknownAddressesAndMethodsAnswerInJson() throws Exception {
+            HttpResponse<String> nope = send(app, "GET", "/nope", null);
+            assertEquals(404, nope.statusCode());
+            assertTrue(nope.headers().firstValue("Content-Type").orElse("").startsWith("application/json"));
+            assertEquals("NOT_FOUND", code(nope));
+            assertTrue(JSON.readTree(nope.body()).get("details").asText().contains("/swagger"));
+
+            HttpResponse<String> typo = send(app, "GET", "/queue/DEV.QUEUE.1/messages", null);
+            assertEquals(404, typo.statusCode());
+            assertTrue(typo.body().contains("Did you mean /queues/DEV.QUEUE.1/messages?"), typo.body());
+
+            HttpResponse<String> wrongMethod = send(app, "POST", "/health/live", null);
+            assertEquals(405, wrongMethod.statusCode(), wrongMethod.body());
+            assertEquals("METHOD_NOT_ALLOWED", code(wrongMethod));
+            assertEquals("GET", wrongMethod.headers().firstValue("Allow").orElse(""));
+            HttpResponse<String> put = send(app, "PUT", "/queues/Q/messages", "x");
+            assertEquals(405, put.statusCode());
+            assertTrue(put.headers().firstValue("Allow").orElse("").contains("POST"), put.headers().toString());
+
+            // оборванный id — по-прежнему 404, а не 405 и не очистка очереди
+            assertEquals(404, send(app, "DELETE", "/queues/Q/messages/", null).statusCode());
+
+            HttpResponse<String> root = send(app, "GET", "/", null);
+            assertEquals(302, root.statusCode());
+            assertEquals("/swagger", root.headers().firstValue("Location").orElse(""));
         }
 
         @Test

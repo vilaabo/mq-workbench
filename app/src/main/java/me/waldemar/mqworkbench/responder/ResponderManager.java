@@ -36,8 +36,12 @@ public class ResponderManager {
             MQConstants.MQRC_UNKNOWN_ALIAS_BASE_Q, MQConstants.MQRC_OBJECT_NAME_ERROR);
 
     public static class Conflict extends RuntimeException {
-        Conflict(String message) {
+        /** Прежний респондер с этим именем ещё останавливается: повтор через несколько секунд пройдёт. */
+        public final boolean stopping;
+
+        Conflict(String message, boolean stopping) {
             super(message);
+            this.stopping = stopping;
         }
     }
 
@@ -123,11 +127,11 @@ public class ResponderManager {
             Responder existing = running.get(cfg.name());
             if (existing != null && existing.stopping()) {
                 throw new Conflict("The previous responder '" + cfg.name() + "' is still stopping; "
-                        + "repeat the request in a few seconds");
+                        + "repeat the request in a few seconds", true);
             }
             if (existing != null) {
                 throw new Conflict("A responder named '" + cfg.name() + "' already exists; "
-                        + "use PUT /responders/" + cfg.name() + " to replace it");
+                        + "use PUT /responders/" + cfg.name() + " to replace it", false);
             }
             probe(cfg.requestQueue());
             Responder r = start(cfg);
@@ -154,7 +158,7 @@ public class ResponderManager {
             Responder existing = running.get(name);
             if (existing != null && existing.stopping()) {
                 throw new Conflict("The previous responder '" + name + "' is still stopping; "
-                        + "repeat the request in a few seconds");
+                        + "repeat the request in a few seconds", true);
             }
             if (existing != null && existing.config().equals(cfg)) {
                 return new Upsert(existing.status(), false);
@@ -164,7 +168,7 @@ public class ResponderManager {
                 existing.stop();
                 if (!existing.awaitTermination(STOP_TIMEOUT_MS)) {
                     throw new Conflict("The previous responder '" + name + "' did not stop within "
-                            + STOP_TIMEOUT_MS / 1000 + " s; repeat the request in a few seconds");
+                            + STOP_TIMEOUT_MS / 1000 + " s; repeat the request in a few seconds", true);
                 }
             }
             Responder r = start(cfg);
