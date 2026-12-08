@@ -40,7 +40,12 @@ public record ResponderStatus(
                 + "attempts. Details are in the journal")
         long errors,
 
+        @OpenApiDescription("The last problem, in words; null when there was none")
         String lastError,
+
+        @OpenApiDescription("When the last message arrived; null until the first one")
         String lastActivityAt,
+
+        @OpenApiDescription("When this responder started")
         String startedAt
 ) {}

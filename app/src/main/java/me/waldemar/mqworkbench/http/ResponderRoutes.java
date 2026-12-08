@@ -36,6 +36,8 @@ import java.util.stream.Stream;
  */
 class ResponderRoutes {
 
+    static final int DEFAULT_JOURNAL_LIMIT = 50;
+
     private static final Logger log = LoggerFactory.getLogger(ResponderRoutes.class);
 
     /** Неизвестные поля проверяются явно (rejectUnknownFields) — с подсказкой, а не исключением Jackson. */
@@ -70,8 +72,7 @@ class ResponderRoutes {
                     + "that cannot be read (400) is rejected. If the queue manager is down, the responder starts "
                     + "anyway and connects when it is back.",
             tags = "responders",
-            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true,
-                    example = "orders-stub"),
+            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true),
             requestBody = @OpenApiRequestBody(required = true,
                     content = @OpenApiContent(from = ResponderConfig.class, example = CONFIG_EXAMPLE)),
             responses = {
@@ -131,8 +132,11 @@ class ResponderRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void createResponder(Context ctx) {
+        ctx.header("Deprecation", OpenApiDocs.DEPRECATED_SINCE);
         Params.allowOnly(ctx);
-        ResponderStatus status = responders.create(configBody(ctx));
+        ResponderConfig cfg = configBody(ctx);
+        if (cfg.name() != null) ctx.header("Link", "<" + location(cfg.name()) + ">; rel=\"successor-version\"");
+        ResponderStatus status = responders.create(cfg);
         ctx.header("Location", location(status.name()));
         ctx.status(HttpStatus.CREATED);
         ctx.json(status);
@@ -159,8 +163,7 @@ class ResponderRoutes {
             summary = "Status of one responder",
             description = "Configuration, state and counters. The output can be sent back to PUT as is.",
             tags = "responders",
-            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true,
-                    example = "orders-stub"),
+            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true),
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = ResponderStatus.class)),
                     @OpenApiResponse(status = "404", description = "No responder with that name",
@@ -186,8 +189,7 @@ class ResponderRoutes {
                     + "can be reused at once; a message it was processing returns to the queue. `202`: still "
                     + "finishing — it stays in the list as STOPPING, keeps the name and disappears on its own.",
             tags = "responders",
-            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true,
-                    example = "orders-stub"),
+            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true),
             responses = {
                     @OpenApiResponse(status = "200", description = "Stopped; final statistics",
                             content = @OpenApiContent(from = ResponderStatus.class)),
@@ -219,10 +221,10 @@ class ResponderRoutes {
                     + "WireMock answers 404 with a near-miss report — the closest stub and what differed — and it is "
                     + "in `stub.bodyPreview` of the STUB_ERROR entry.",
             tags = "responders",
-            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true,
-                    example = "orders-stub"),
-            queryParams = @OpenApiParam(name = "limit", type = Integer.class, example = "50",
-                    description = "Maximum entries, 1.." + Responder.JOURNAL_CAPACITY + " (default 50)"),
+            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true),
+            queryParams = @OpenApiParam(name = "limit", type = Integer.class,
+                    description = "Maximum entries, 1.." + Responder.JOURNAL_CAPACITY + " (default "
+                            + DEFAULT_JOURNAL_LIMIT + ")"),
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = JournalEntry[].class)),
                     @OpenApiResponse(status = "400", description = "Invalid limit",
@@ -233,7 +235,7 @@ class ResponderRoutes {
     void responderJournal(Context ctx) {
         Params.allowOnly(ctx, "limit");
         String name = ctx.pathParam("name");
-        int limit = Params.intQuery(ctx, "limit", 50, 1, Responder.JOURNAL_CAPACITY);
+        int limit = Params.intQuery(ctx, "limit", DEFAULT_JOURNAL_LIMIT, 1, Responder.JOURNAL_CAPACITY);
         List<JournalEntry> entries = responders.journal(name, limit);
         if (entries == null) {
             notFound(ctx, name);
@@ -250,8 +252,7 @@ class ResponderRoutes {
             description = "Zeroes the counters and clears `lastError` and the journal; the listener keeps running. "
                     + "Call it at the start of a test to assert on exact numbers afterwards.",
             tags = "responders",
-            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true,
-                    example = "orders-stub"),
+            pathParams = @OpenApiParam(name = "name", description = "Responder name", required = true),
             responses = {
                     @OpenApiResponse(status = "200", description = "Status with zeroed counters",
                             content = @OpenApiContent(from = ResponderStatus.class)),

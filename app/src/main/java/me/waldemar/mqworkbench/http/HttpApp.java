@@ -99,6 +99,8 @@ public final class HttpApp {
                     // Значение вставляется в JS страницы как есть (дефолт — "'alpha'" с кавычками),
                     // поэтому здесь JS-выражение null, а не пустая строка — та ломает страницу
                     .withTagsSorter("null")
+                    // устаревшие операции — в конец своего раздела, остальные в порядке спецификации
+                    .withOperationsSorter(OpenApiDocs.DEPRECATED_LAST)
                     // иначе браузер отправляет адрес спецификации внутреннего стенда на validator.swagger.io
                     .withValidatorUrl("none")));
 
@@ -178,6 +180,8 @@ public final class HttpApp {
             responses = @OpenApiResponse(status = "200", description = "The queue manager answers",
                     content = @OpenApiContent(from = HealthResponse.class)))
     private void legacyHealth(Context ctx) throws MQException, IOException {
+        ctx.header("Deprecation", OpenApiDocs.DEPRECATED_SINCE);
+        ctx.header("Link", "</health/ready>; rel=\"successor-version\"");
         ready(ctx);
     }
 

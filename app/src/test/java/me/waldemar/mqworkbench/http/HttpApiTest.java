@@ -126,6 +126,8 @@ class HttpApiTest {
             assertTrue(ui.body().contains(bundle), "Swagger UI page references " + bundle);
             // настройки плагина попадают в JS страницы без экранирования — пустое значение ломает скрипт
             assertTrue(ui.body().contains("tagsSorter: null,"), "tags keep the spec order");
+            assertTrue(ui.body().contains("operationsSorter: " + OpenApiDocs.DEPRECATED_LAST + ","),
+                    "deprecated operations go last");
             assertTrue(ui.body().contains("validatorUrl: \"none\""), "no calls to validator.swagger.io");
             assertTrue(!ui.body().matches("(?s).*:\\s*,.*"), "no empty values in the Swagger UI config script");
             assertEquals(200, send(app, "GET", bundle, null).statusCode(),
@@ -144,7 +146,10 @@ class HttpApiTest {
             String cause = error.get("cause").asText();
             assertTrue(cause.contains("QM1 at 127.0.0.1:1") && cause.contains("nothing is listening on port 1")
                     && cause.contains("MQ_PORT") && !cause.contains("AMQ"), cause);
-            assertEquals(502, send(app, "GET", "/health", null).statusCode(), "deprecated alias of /health/ready");
+            HttpResponse<String> legacy = send(app, "GET", "/health", null);
+            assertEquals(502, legacy.statusCode(), "deprecated alias of /health/ready");
+            assertEquals(OpenApiDocs.DEPRECATED_SINCE, legacy.headers().firstValue("Deprecation").orElse(""));
+            assertEquals("</health/ready>; rel=\"successor-version\"", legacy.headers().firstValue("Link").orElse(""));
 
             // операции с очередями — тот же ответ, хотя подключение только что не удалось и они его не ждут
             HttpResponse<String> browse = send(app, "GET", "/queues/DEV.QUEUE.1/messages", null,
@@ -204,8 +209,65 @@ class HttpApiTest {
                         }
                     }));
             assertTrue(stringly.isEmpty(), "integer examples written as strings: " + stringly);
-            JsonNode limitExample = findParam(spec, "/paths/~1queues~1{queue}~1messages/get", "limit").get("example");
-            assertTrue(limitExample.isNumber() && limitExample.asInt() == 200, String.valueOf(limitExample));
+            // пределы и умолчания — в схеме, а не примером (пример Swagger UI отправил бы как значение)
+            JsonNode limit = findParam(spec, "/paths/~1queues~1{queue}~1messages/get", "limit").get("schema");
+            assertEquals(200, limit.get("default").asInt());
+            assertEquals(1, limit.get("minimum").asInt());
+            assertEquals(1000, limit.get("maximum").asInt());
+        }
+
+        @Test
+        void specConstrainsInputAndPrefillsNothingThatWouldBeSent() throws Exception {
+            JsonNode spec = spec(app);
+            List<String> prefilled = new ArrayList<>();
+            spec.get("paths").fields().forEachRemaining(p -> p.getValue().fields().forEachRemaining(m -> {
+                for (JsonNode param : m.getValue().path("parameters")) {
+                    boolean header = param.path("in").asText().equals("header");
+                    // запись, заголовки сообщения и фильтр списка очередей: пример ушёл бы в запрос
+                    if (param.has("example") && (!m.getKey().equals("get") || header
+                            || param.path("name").asText().equals("name"))) {
+                        prefilled.add(m.getKey() + " " + p.getKey() + " " + param.path("name").asText());
+                    }
+                }
+            }));
+            assertTrue(prefilled.isEmpty(), "Swagger UI would send these examples as values: " + prefilled);
+
+            JsonNode wait = findParam(spec, "/paths/~1queues~1{queue}~1messages~1{messageId}/delete", "waitSeconds");
+            assertEquals(300, wait.at("/schema/maximum").asInt());
+            assertEquals("[\"msgId\",\"corrId\"]",
+                    findParam(spec, "/paths/~1rpc/post", "correlation").at("/schema/enum").toString());
+            String messageId = findParam(spec, "/paths/~1queues~1{queue}~1messages~1{messageId}/get", "messageId")
+                    .at("/schema/pattern").asText();
+            assertTrue("next".matches(messageId) && "414D51".matches(messageId) && !"nxt".matches(messageId));
+
+            JsonNode schemas = spec.at("/components/schemas");
+            assertEquals("[\"integer\",\"null\"]", schemas.at("/BrowseResponse/properties/depth/type").toString(),
+                    "\"null when …\" in the description means the field may be null");
+            assertEquals("null", schemas.at("/JournalEntry/properties/stub/anyOf/1/type").asText());
+            assertEquals("date-time", schemas.at("/ResponderStatus/properties/startedAt/format").asText());
+            List<String> states = new ArrayList<>();
+            schemas.at("/ResponderStatus/properties/state/enum").forEach(v -> states.add(v.asText()));
+            assertEquals(Arrays.stream(me.waldemar.mqworkbench.responder.Responder.State.values()).map(Enum::name)
+                    .toList(), states);
+            List<String> configFields = new ArrayList<>();
+            schemas.at("/ResponderConfig/properties").fieldNames().forEachRemaining(configFields::add);
+            assertEquals(Arrays.stream(me.waldemar.mqworkbench.responder.ResponderConfig.class.getRecordComponents())
+                    .map(java.lang.reflect.RecordComponent::getName).toList(), configFields,
+                    "only the fields of the config, no helper methods");
+
+            spec.get("paths").fields().forEachRemaining(p -> p.getValue().fields().forEachRemaining(m -> {
+                JsonNode op = m.getValue();
+                String where = m.getKey() + " " + p.getKey();
+                if (op.at("/responses/201").isObject()) {
+                    assertTrue(op.at("/responses/201/headers/Location").isObject(), where + ": Location");
+                }
+                if (op.path("deprecated").asBoolean()) {
+                    String ok = op.at("/responses/201").isObject() ? "201" : "200";
+                    assertTrue(op.at("/responses/" + ok + "/headers/Deprecation").isObject(), where + ": Deprecation");
+                }
+                op.path("responses").forEach(r -> r.path("headers").fieldNames().forEachRemaining(h ->
+                        assertTrue(!h.contains("{"), where + ": header name with a placeholder: " + h)));
+            }));
         }
 
         private static JsonNode findParam(JsonNode spec, String operation, String name) {
@@ -240,7 +302,9 @@ class HttpApiTest {
                 String tag = op.at("/tags/0").asText();
                 if ((tag.equals("queues") || tag.equals("service")) && !OpenApiDocs.WITHOUT_MQ.contains(p.getKey())) {
                     for (String code : List.of("403", "500", "502")) {
-                        assertTrue(op.at("/responses").has(code), op.get("operationId") + " lacks " + code);
+                        // проверки здоровья очередей не открывают — «нет прав на очередь» им не грозит
+                        boolean expected = tag.equals("queues") || !code.equals("403");
+                        assertEquals(expected, op.at("/responses").has(code), op.get("operationId") + ": " + code);
                     }
                 }
                 assertTrue(!op.path("description").asText().isBlank(), op.get("operationId") + " has no description");

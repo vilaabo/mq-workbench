@@ -122,6 +122,7 @@ public record ResponderConfig(
      * Шаблон проверяется сразу: иначе ошибка всплыла бы только на первом сообщении, и каждое сообщение
      * после трёх «временных» сбоев выбрасывалось бы из очереди без ответа, а стаб так и не вызывался бы.
      */
+    @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     private void validatePathTemplate() {
         if (pathTemplate == null) return; // normalized() подставляет дефолт
         String sample = pathTemplate.replace("{operation}", "x").replace("{queue}", "x");

@@ -36,11 +36,11 @@ class QueueRoutes {
 
     private static final Logger log = LoggerFactory.getLogger(QueueRoutes.class);
 
-    private static final int DEFAULT_BROWSE_LIMIT = 200;
-    private static final int MAX_BROWSE_LIMIT = 1_000;
+    static final int DEFAULT_BROWSE_LIMIT = 200;
+    static final int MAX_BROWSE_LIMIT = 1_000;
     private static final int PREVIEW_CHARS = 2_000;
-    private static final int DEFAULT_RPC_TIMEOUT_SECONDS = 30;
-    private static final int MAX_WAIT_SECONDS = 300;
+    static final int DEFAULT_RPC_TIMEOUT_SECONDS = 30;
+    static final int MAX_WAIT_SECONDS = 300;
     /** Значение {messageId}, означающее «первое сообщение очереди». */
     static final String NEXT = "next";
 
@@ -68,8 +68,8 @@ class QueueRoutes {
             tags = "queues",
             queryParams = {
                     @OpenApiParam(name = "name",
-                            description = "Queue name, or a generic name with a trailing `*` (default `*`)",
-                            example = "DEV.*"),
+                            description = "Queue name, or a generic name with a trailing `*`, e.g. `DEV.*` "
+                                    + "(default `*`)"),
                     @OpenApiParam(name = "includeSystem", type = Boolean.class,
                             description = "Include SYSTEM.* queues (default false)")
             },
@@ -134,7 +134,7 @@ class QueueRoutes {
                     example = "DEV.QUEUE.1"),
             queryParams = {
                     @OpenApiParam(name = "limit", type = Integer.class,
-                            description = "Maximum messages in the response, 1..1000 (default 200)", example = "200"),
+                            description = "Maximum messages in the response, 1..1000 (default 200)"),
                     @OpenApiParam(name = "after",
                             description = "`nextAfter` of the previous page. 404 if that message is gone meanwhile"),
                     @OpenApiParam(name = "correlationId",
@@ -174,8 +174,7 @@ class QueueRoutes {
                     + "GET returns, so copying the headers of a read message reproduces it. For properties prefer "
                     + "`X-MQ-Properties`: header *names* are case-insensitive, MQ property names are not.",
             tags = "queues",
-            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
-                    example = "DEV.QUEUE.1"),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true),
             requestBody = @OpenApiRequestBody(description = "Message body, taken as-is",
                     content = {
                             @OpenApiContent(mimeType = "application/json", type = "object",
@@ -222,8 +221,7 @@ class QueueRoutes {
                     + "parameters: any is rejected with 400 and nothing is deleted, so a request meant for "
                     + "`DELETE .../messages/next?correlationId=...` cannot empty the queue.",
             tags = "queues",
-            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
-                    example = "DEV.QUEUE.1"),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true),
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = PurgeResponse.class)),
                     @OpenApiResponse(status = "409", description = "Queue held exclusively, or get inhibited",
@@ -264,7 +262,7 @@ class QueueRoutes {
             },
             queryParams = {
                     @OpenApiParam(name = "correlationId", description = "Only a message with this CorrelId (hex)"),
-                    @OpenApiParam(name = "waitSeconds", type = Integer.class, example = "0",
+                    @OpenApiParam(name = "waitSeconds", type = Integer.class,
                             description = "Wait up to this long for a matching message, 0..300 (default 0)"),
                     @OpenApiParam(name = "raw", type = Boolean.class,
                             description = "true — the stored bytes as application/octet-stream, no transcoding")
@@ -297,13 +295,13 @@ class QueueRoutes {
                     + "?correlationId=<request MsgId>&waitSeconds=30`.",
             tags = "queues",
             pathParams = {
-                    @OpenApiParam(name = "queue", description = "Queue name", required = true, example = "DEV.QUEUE.1"),
-                    @OpenApiParam(name = "messageId", required = true, example = NEXT,
+                    @OpenApiParam(name = "queue", description = "Queue name", required = true),
+                    @OpenApiParam(name = "messageId", required = true,
                             description = "MsgId in hex (up to 48 characters), or `next` for the first message")
             },
             queryParams = {
                     @OpenApiParam(name = "correlationId", description = "Only a message with this CorrelId (hex)"),
-                    @OpenApiParam(name = "waitSeconds", type = Integer.class, example = "0",
+                    @OpenApiParam(name = "waitSeconds", type = Integer.class,
                             description = "Wait up to this long for a matching message, 0..300 (default 0)"),
                     @OpenApiParam(name = "raw", type = Boolean.class,
                             description = "true — the stored bytes as application/octet-stream, no transcoding")
@@ -371,13 +369,13 @@ class QueueRoutes {
                     + "CorrelId are in the response headers.",
             tags = "queues",
             queryParams = {
-                    @OpenApiParam(name = "requestQueue", required = true, example = "APP.REQUEST.Q",
-                            description = "Queue to put the request on"),
-                    @OpenApiParam(name = "replyQueue", required = true, example = "APP.REPLY.Q",
-                            description = "Queue to wait for the reply on"),
-                    @OpenApiParam(name = "timeoutSeconds", type = Integer.class, example = "30",
+                    @OpenApiParam(name = "requestQueue", required = true,
+                            description = "Queue to put the request on, e.g. APP.REQUEST.Q"),
+                    @OpenApiParam(name = "replyQueue", required = true,
+                            description = "Queue to wait for the reply on, e.g. APP.REPLY.Q"),
+                    @OpenApiParam(name = "timeoutSeconds", type = Integer.class,
                             description = "Reply timeout, 1..300 (default 30)"),
-                    @OpenApiParam(name = "correlation", example = "msgId", description = "msgId (default) or corrId"),
+                    @OpenApiParam(name = "correlation", description = "msgId (default) or corrId"),
                     @OpenApiParam(name = "raw", type = Boolean.class,
                             description = "true — the reply's stored bytes as application/octet-stream")
             },
@@ -545,6 +543,7 @@ class QueueRoutes {
             int persistence,
             @OpenApiDescription("Tenths of a second; -1 = unlimited")
             int expiry,
+            @OpenApiDescription("When the message was put; null when MQ did not set it")
             String putDateTime,
             String replyToQueue,
             String replyToQueueManager,

@@ -6,7 +6,7 @@ import java.util.Map;
 
 /** Одна доставка сообщения респондеру: что пришло, что ответил стаб, куда ушёл ответ и чем всё кончилось. */
 public record JournalEntry(
-        @OpenApiDescription("When the delivery was processed (ISO-8601)")
+        @OpenApiDescription("When the delivery was processed")
         String at,
 
         @OpenApiDescription("REPLIED — reply put; SILENCED — the stub answered 204, no reply; "
