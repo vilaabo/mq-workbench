@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -613,9 +614,13 @@ class HttpApiTest {
 
         @Test
         void allZeroIdsAreRefusedBecauseMqMatchesAnyMessage() throws Exception {
-            assertEquals(400, send(app, "DELETE", "/queues/Q/messages/00", null).statusCode());
+            HttpResponse<String> byMessageId = send(app, "DELETE", "/queues/Q/messages/00", null);
+            assertEquals(400, byMessageId.statusCode());
+            assertFalse(byMessageId.body().contains("CorrelId"), "the hint is about CorrelId only: " + byMessageId.body());
             assertEquals(400, send(app, "GET", "/queues/Q/messages/" + "0".repeat(48), null).statusCode());
-            assertEquals(400, send(app, "GET", "/queues/Q/messages?correlationId=0000", null).statusCode());
+            HttpResponse<String> byCorrelId = send(app, "GET", "/queues/Q/messages?correlationId=0000", null);
+            assertEquals(400, byCorrelId.statusCode());
+            assertTrue(byCorrelId.body().contains("cannot be selected by CorrelId"), byCorrelId.body());
             assertEquals(400, send(app, "GET", "/queues/Q/messages?after=00", null).statusCode());
             assertEquals(400, send(app, "POST", "/rpc?requestQueue=A&replyQueue=B&correlation=corrId", "x",
                     "Content-Type", "text/plain", "X-MQ-Correlation-Id", "0".repeat(48)).statusCode());

@@ -367,8 +367,11 @@ public final class HttpCodec {
         for (byte b : id) {
             if (b != 0) return;
         }
+        String hint = what.toLowerCase(Locale.ROOT).contains("correlation")
+                ? ". A message without a CorrelId cannot be selected by CorrelId"
+                : "";
         throw new BadInput(what + " is all zeros: MQ treats an all-zero id as \"match any message\", so it "
-                + "cannot select one. A message without a CorrelId cannot be selected by CorrelId");
+                + "cannot select one" + hint);
     }
 
     // ---------- ответ ----------
