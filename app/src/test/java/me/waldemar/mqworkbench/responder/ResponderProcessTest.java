@@ -22,6 +22,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -158,6 +159,39 @@ class ResponderProcessTest {
         assertEquals("CLIENT.REPLY.Q", e.reply().queue());
         assertEquals("CreateOrder", e.operation());
         assertEquals("{\"orderId\":42}", e.request().bodyPreview());
+    }
+
+    @Test
+    void messageWithAnUnparsableTypedPropertyIsStillAnswered() throws Exception {
+        // раньше NumberFormatException из парсера IBM уходил в цикл переподключения: сообщение
+        // откатывалось и приходило снова — респондер застревал на нём навсегда
+        stub = respond(200, "<ok/>", "Content-Type", "application/xml");
+        byte[] folder = "<usr><operation>CreateOrder</operation><n dt='i4'>abc</n></usr>"
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] padded = Arrays.copyOf(folder, (folder.length + 3) / 4 * 4);
+        Arrays.fill(padded, folder.length, padded.length, (byte) ' ');
+        MQMessage m = new MQMessage();
+        m.format = MQConstants.MQFMT_RF_HEADER_2;
+        m.characterSet = 1208;
+        m.messageType = MQConstants.MQMT_REQUEST;
+        m.messageId = MSG_ID;
+        m.replyToQueueName = "CLIENT.REPLY.Q";
+        m.writeString(MQConstants.MQRFH_STRUC_ID);
+        m.writeInt(MQConstants.MQRFH_VERSION_2);
+        m.writeInt(MQConstants.MQRFH_STRUC_LENGTH_FIXED_2 + 4 + padded.length);
+        m.writeInt(m.encoding);
+        m.writeInt(1208);
+        m.writeString(MQConstants.MQFMT_STRING);
+        m.writeInt(MQConstants.MQRFH_NONE);
+        m.writeInt(1208);
+        m.writeInt(padded.length);
+        m.write(padded);
+        m.write("{}".getBytes(StandardCharsets.UTF_8));
+        m.seek(0);
+
+        assertEquals(Disposition.COMMIT, responder().process(m, capture()));
+        assertEquals(List.of("/mq/CreateOrder"), paths);
+        assertEquals(1, sent.size(), "the reply was sent");
     }
 
     @Test

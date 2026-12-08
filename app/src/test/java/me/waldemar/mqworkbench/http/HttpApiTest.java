@@ -354,6 +354,28 @@ class HttpApiTest {
         }
 
         @Test
+        void purgeWithQueryParametersIsRefusedInsteadOfEmptyingTheQueue() throws Exception {
+            // забыли /next — это не должна быть очистка всей очереди (иначе было бы 502: запрос ушёл в MQ)
+            HttpResponse<String> r = send(app, "DELETE", "/queues/Q/messages?correlationId=414D51", null);
+            assertEquals(400, r.statusCode(), r.body());
+            assertTrue(JSON.readTree(r.body()).get("details").asText().contains("/messages/next"), r.body());
+            assertEquals(502, send(app, "DELETE", "/queues/Q/messages", null).statusCode(), "plain purge goes to MQ");
+        }
+
+        @Test
+        void allZeroIdsAreRefusedBecauseMqMatchesAnyMessage() throws Exception {
+            assertEquals(400, send(app, "DELETE", "/queues/Q/messages/00", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues/Q/messages/" + "0".repeat(48), null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues/Q/messages?correlationId=0000", null).statusCode());
+            assertEquals(400, send(app, "GET", "/queues/Q/messages?after=00", null).statusCode());
+            assertEquals(400, send(app, "POST", "/rpc?requestQueue=A&replyQueue=B&correlation=corrId", "x",
+                    "Content-Type", "text/plain", "X-MQ-Correlation-Id", "0".repeat(48)).statusCode());
+            // при отправке нулевой CorrelId — обычное «без корреляции»: запрос уходит в MQ
+            assertEquals(502, send(app, "POST", "/queues/Q/messages", "x",
+                    "Content-Type", "text/plain", "X-MQ-Correlation-Id", "0".repeat(48)).statusCode());
+        }
+
+        @Test
         void crossSiteReadsAreNotBlocked() throws Exception {
             assertEquals(200, send(app, "GET", "/responders", null,
                     "Origin", "https://wiki.example", "Sec-Fetch-Site", "cross-site").statusCode());

@@ -214,7 +214,9 @@ class QueueRoutes {
             description = "Takes every message off the queue without transferring the bodies, so tens of "
                     + "thousands of messages go in seconds. Bounded by the depth at the start: messages put during "
                     + "the purge are counted in `remaining`. Through an alias the depth is unknown: the purge stops "
-                    + "when the queue is empty or after 100 000 messages, and `remaining` is null.",
+                    + "when the queue is empty or after 100 000 messages, and `remaining` is null. Takes no query "
+                    + "parameters: any is rejected with 400 and nothing is deleted, so a request meant for "
+                    + "`DELETE .../messages/next?correlationId=...` cannot empty the queue.",
             tags = "queues",
             pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
                     example = "DEV.QUEUE.1"),
@@ -225,6 +227,13 @@ class QueueRoutes {
             })
     void purge(Context ctx) throws MQException, IOException {
         String queue = ctx.pathParam("queue");
+        // у очистки нет параметров. ?correlationId=... здесь почти наверняка значит, что забыли /next
+        // в пути, и молча очистить всю очередь вместо одного сообщения нельзя
+        if (!ctx.queryParamMap().isEmpty()) {
+            throw new BadInput("Purge takes no query parameters, got: "
+                    + String.join(", ", ctx.queryParamMap().keySet()) + ". Nothing was deleted. "
+                    + "To consume one message use DELETE /queues/" + queue + "/messages/next (or /{messageId})");
+        }
         MqService.PurgeResult r = mq.purge(queue);
         ctx.json(new PurgeResponse(queue, r.purged(), r.remaining()));
         log.info("PURGE {}: purged={} remaining={}", queue, r.purged(), r.remaining());
@@ -417,6 +426,10 @@ class QueueRoutes {
         if (byCorrelId && opts.correlationId() == null) {
             throw new BadInput("correlation=corrId requires the X-MQ-Correlation-Id header");
         }
+        if (byCorrelId) {
+            // ответ ищется по этому CorrelId; нулевой совпал бы с любым — забрали бы чужой ответ
+            HttpCodec.requireNonZeroId(Messages.padId(opts.correlationId()), "X-MQ-Correlation-Id");
+        }
         MQMessage request = Messages.build(HttpCodec.requestBody(ctx.bodyAsBytes(), ctx.contentType(), opts), opts);
         if (opts.replyToQueue() == null) request.replyToQueueName = replyQueue;
         if (opts.messageType() == null) request.messageType = MQConstants.MQMT_REQUEST;
@@ -446,6 +459,11 @@ class QueueRoutes {
     private static void respondMessage(Context ctx, StoredMessage m, boolean raw) {
         HttpCodec.messageHeaders(m).forEach(ctx::header);
         HttpCodec.HttpBody body = HttpCodec.httpBody(m, raw);
+        // тело — чужие данные из очереди, а отдаётся с origin сервиса: XHTML/SVG со <script>, открытый в
+        // браузере, выполнился бы здесь и прошёл бы проверку Origin (создать респондер, читать очереди).
+        // sandbox — документ без скриптов и с уникальным origin; nosniff — браузер не угадывает тип сам
+        ctx.header("Content-Security-Policy", "sandbox");
+        ctx.header("X-Content-Type-Options", "nosniff");
         ctx.contentType(body.contentType());
         ctx.result(body.bytes());
     }

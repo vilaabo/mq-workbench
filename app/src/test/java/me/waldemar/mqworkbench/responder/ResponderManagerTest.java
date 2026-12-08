@@ -192,6 +192,19 @@ class ResponderManagerTest {
         assertThrows(IllegalArgumentException.class, () -> m.create(config("a/b", "Q")));
     }
 
+    @Test
+    void brokenPathTemplateIsRejectedUpFront() {
+        // раньше такой шаблон принимался (201), а каждое сообщение потом выбрасывалось без ответа
+        ResponderManager m = manager(null);
+        for (String template : List.of("/mq/{Operation}", "/mq/{op}", "/mq/a b", "/mq/100%")) {
+            ResponderConfig cfg = new ResponderConfig("t", "Q", "REPLY.Q", "http://wiremock:8080", template,
+                    null, null, null, null);
+            assertThrows(IllegalArgumentException.class, () -> m.create(cfg), template);
+        }
+        m.create(new ResponderConfig("ok", "Q", "REPLY.Q", "http://wiremock:8080", "/stubs/{queue}/{operation}",
+                null, null, null, null));
+    }
+
     private List<Path> backups() throws IOException {
         try (Stream<Path> files = Files.list(dir)) {
             return files.filter(p -> p.getFileName().toString().endsWith(".bak")).toList();

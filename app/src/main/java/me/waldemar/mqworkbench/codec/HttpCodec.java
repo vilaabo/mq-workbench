@@ -235,12 +235,27 @@ public final class HttpCodec {
             throw new BadInput(what + ": at most " + MAX_ID_HEX_CHARS + " hex characters (24 bytes), got "
                     + trimmed.length());
         }
+        byte[] id;
         try {
-            return Messages.padId(Messages.fromHex(trimmed));
+            id = Messages.padId(Messages.fromHex(trimmed));
         } catch (IllegalArgumentException e) {
             throw new BadInput(what + " must be a hex string of up to " + MAX_ID_HEX_CHARS
                     + " characters, got: " + s);
         }
+        requireNonZeroId(id, what);
+        return id;
+    }
+
+    /**
+     * Нулевой MsgId/CorrelId (MQMI_NONE/MQCI_NONE) MQ при поиске считает «любой»: DELETE .../messages/00
+     * забрал бы первое попавшееся сообщение, а фильтр по нему ничего бы не фильтровал.
+     */
+    public static void requireNonZeroId(byte[] id, String what) {
+        for (byte b : id) {
+            if (b != 0) return;
+        }
+        throw new BadInput(what + " is all zeros: MQ treats an all-zero id as \"match any message\", so it "
+                + "cannot select one. A message without a CorrelId cannot be selected by CorrelId");
     }
 
     // ---------- ответ ----------
@@ -328,7 +343,7 @@ public final class HttpCodec {
      */
     public static HttpBody httpBody(StoredMessage m, boolean raw) {
         if (!raw) {
-            String text = Messages.tryDecodeText(m.body(), m.bodyCharacterSet(), m.bodyEncoding());
+            String text = Messages.decodeTextExactly(m.body(), m.bodyCharacterSet(), m.bodyEncoding());
             if (text != null) {
                 return new HttpBody(sniffContentType(text) + "; charset=utf-8", text.getBytes(StandardCharsets.UTF_8));
             }

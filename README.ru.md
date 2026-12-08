@@ -194,14 +194,14 @@ curl 'http://localhost:8080/queues/DEV.QUEUE.1/messages?limit=100&after=414D5120
 | `waitSeconds` | Ждать подходящее сообщение до стольких секунд, 0..300 (по умолчанию 0) — так автотест дожидается, пока тестируемая система что-то положит |
 | `raw` | `true` — байты как в очереди, `application/octet-stream`, без перекодировки |
 
-Если подходящего сообщения нет (за время ожидания) — `404` с `MQRC_NO_MSG_AVAILABLE` и объяснением в `cause`.
+Если подходящего сообщения нет (за время ожидания) — `404` с `MQRC_NO_MSG_AVAILABLE` и объяснением в `cause`. MsgId или CorrelId из одних нулей (здесь, в `correlationId`, в `after` у просмотра и в `/rpc` с `correlation=corrId`) — `400`: для MQ это «любое сообщение», выбрать по нему одно нельзя.
 
 ```bash
 # положили запрос — забираем ровно его ответ
 curl -X DELETE 'http://localhost:8080/queues/APP.REPLY.Q/messages/next?correlationId=414D5120...&waitSeconds=30'
 ```
 
-Тело сообщения возвращается телом ответа: текст перекодируется в UTF-8, `Content-Type` определяется по содержимому; бинарь приходит как `application/octet-stream`. Метаданные приходят заголовками ответа — теми же именами, что принимает POST, поэтому копирование заголовков воспроизводит сообщение:
+Тело сообщения возвращается телом ответа: текст перекодируется в UTF-8, `Content-Type` определяется по содержимому; бинарь — и любое тело, которое не декодируется в своём CCSID без потерь, чтобы ни один байт не подменился, — приходит как `application/octet-stream`. Тело отдаётся с `Content-Security-Policy: sandbox` и `X-Content-Type-Options: nosniff`: сообщение, открытое в браузере, не может выполнить скрипт против API. Метаданные приходят заголовками ответа — теми же именами, что принимает POST, поэтому копирование заголовков воспроизводит сообщение:
 
 ```
 X-MQ-Message-Id, X-MQ-Correlation-Id, X-MQ-Message-Type, X-MQ-Format (формат тела),
@@ -243,7 +243,7 @@ X-MQ-Properties-Omitted  появляется, если свойства не п
 
 ### DELETE /queues/{queue}/messages
 
-Очистить очередь — **необратимая операция**. Тела по сети не передаются (truncated get с нулевым буфером), поэтому очистка десятков тысяч сообщений занимает секунды. Ответ: `{"queue","purged","remaining"}`, где `remaining` — то, что успели положить во время очистки. Через алиас глубина неизвестна: очистка идёт до опустошения очереди (не больше 100 000 сообщений), а `remaining` — `null`.
+Очистить очередь — **необратимая операция**. Тела по сети не передаются (truncated get с нулевым буфером), поэтому очистка десятков тысяч сообщений занимает секунды. Ответ: `{"queue","purged","remaining"}`, где `remaining` — то, что успели положить во время очистки. Через алиас глубина неизвестна: очистка идёт до опустошения очереди (не больше 100 000 сообщений), а `remaining` — `null`. Параметров у очистки нет: любой параметр — `400`, и ничего не удаляется. `DELETE .../messages?correlationId=...` почти наверняка означает забытый `/next`.
 
 ### POST /rpc?requestQueue=A&replyQueue=B&timeoutSeconds=30&correlation=msgId
 
@@ -290,7 +290,7 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 | `requestQueue` | да | — | Очередь, которую слушает респондер |
 | `wiremockUrl` | да | — | Базовый URL WireMock (схема и хост обязательны) |
 | `replyQueue` | нет | — | Очередь ответов на случай, когда в запросе нет MQMD `ReplyToQ` |
-| `pathTemplate` | нет | `/mq/{operation}` | Путь стаба; подставляются `{operation}` и `{queue}` (= `requestQueue`) |
+| `pathTemplate` | нет | `/mq/{operation}` | Путь стаба; подставляются `{operation}` и `{queue}` (= `requestQueue`). Проверяется при создании: другие `{...}` или путь, из которого не получается URL, — `400` |
 | `operationProperty` | нет | `operation` | Какое свойство RFH2 выбирает стаб |
 | `correlation` | нет | `auto` | `auto` соблюдает флаги MQMD Report из запроса (как узел MQReply в IIB/ACE); `msgId` — CorrelId ответа := MsgId запроса; `corrId` — passthrough |
 | `wiremockTimeoutSeconds` | нет | `10` | Таймаут HTTP-вызова стаба, 1..120 |

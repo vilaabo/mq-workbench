@@ -194,14 +194,14 @@ One message. `{messageId}` is a MsgId in hex — or `next` for the first message
 | `waitSeconds` | Wait up to this long for a matching message, 0..300 (default 0) — how a test waits until the system under test has put something |
 | `raw` | `true` — the stored bytes as `application/octet-stream`, no transcoding |
 
-Nothing matching (within the wait) is `404` with `MQRC_NO_MSG_AVAILABLE` and an explanation in `cause`.
+Nothing matching (within the wait) is `404` with `MQRC_NO_MSG_AVAILABLE` and an explanation in `cause`. An all-zero MsgId or CorrelId (here, in `correlationId`, in browse's `after` and in `/rpc` with `correlation=corrId`) is `400`: MQ treats it as "match any message", so it cannot select one.
 
 ```bash
 # put a request, then collect exactly its reply
 curl -X DELETE 'http://localhost:8080/queues/APP.REPLY.Q/messages/next?correlationId=414D5120...&waitSeconds=30'
 ```
 
-The message body is the response body: text is transcoded to UTF-8 with a sniffed `Content-Type`; binary comes as `application/octet-stream`. Metadata comes back as response headers — the same names POST accepts, so copying them reproduces the message:
+The message body is the response body: text is transcoded to UTF-8 with a sniffed `Content-Type`; binary — and any body that does not decode exactly in its CCSID, so no byte is replaced — comes as `application/octet-stream`. The body is served with `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so a message opened in a browser cannot run scripts against the API. Metadata comes back as response headers — the same names POST accepts, so copying them reproduces the message:
 
 ```
 X-MQ-Message-Id, X-MQ-Correlation-Id, X-MQ-Message-Type, X-MQ-Format (body format),
@@ -243,7 +243,7 @@ MQ itself rejects `X-MQ-Message-Type: REQUEST` without `X-MQ-Reply-To-Queue` —
 
 ### DELETE /queues/{queue}/messages
 
-Purge the queue — **destructive and irreversible**. Bodies are not transferred over the network (truncated get with a zero buffer), so clearing tens of thousands of messages takes seconds. Response: `{"queue","purged","remaining"}`; `remaining` counts anything produced while the purge ran. Through an alias the depth is unknown: the purge runs until the queue is empty (at most 100 000 messages) and `remaining` is `null`.
+Purge the queue — **destructive and irreversible**. Bodies are not transferred over the network (truncated get with a zero buffer), so clearing tens of thousands of messages takes seconds. Response: `{"queue","purged","remaining"}`; `remaining` counts anything produced while the purge ran. Through an alias the depth is unknown: the purge runs until the queue is empty (at most 100 000 messages) and `remaining` is `null`. It takes no query parameters: any is `400` and nothing is deleted — `DELETE .../messages?correlationId=...` is almost certainly a forgotten `/next`.
 
 ### POST /rpc?requestQueue=A&replyQueue=B&timeoutSeconds=30&correlation=msgId
 
@@ -290,7 +290,7 @@ curl -X PUT http://localhost:8080/responders/orders-stub -H 'Content-Type: appli
 | `requestQueue` | yes | — | Queue to listen on |
 | `wiremockUrl` | yes | — | WireMock base URL (scheme and host required) |
 | `replyQueue` | no | — | Reply queue used when the request has no MQMD `ReplyToQ` |
-| `pathTemplate` | no | `/mq/{operation}` | Stub path; `{operation}` and `{queue}` (= `requestQueue`) are substituted |
+| `pathTemplate` | no | `/mq/{operation}` | Stub path; `{operation}` and `{queue}` (= `requestQueue`) are substituted. Checked on create: any other `{...}` or a path that is not a valid URL is `400` |
 | `operationProperty` | no | `operation` | Which RFH2 property selects the stub |
 | `correlation` | no | `auto` | `auto` honors the request's MQMD Report flags (as MQReply does in IIB/ACE); `msgId` = reply CorrelId := request MsgId; `corrId` = passthrough |
 | `wiremockTimeoutSeconds` | no | `10` | HTTP timeout for the stub call, 1..120 |

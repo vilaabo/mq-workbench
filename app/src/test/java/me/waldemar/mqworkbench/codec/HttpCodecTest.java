@@ -125,6 +125,26 @@ class HttpCodecTest {
         assertThrows(BadInput.class, () -> HttpCodec.parseId("", "id"));
         assertThrows(BadInput.class, () -> HttpCodec.parseId("next", "id"));
         assertThrows(BadInput.class, () -> HttpCodec.parseId("A".repeat(50), "id"));
+        // MQMI_NONE/MQCI_NONE при поиске совпадают с любым сообщением
+        assertThrows(BadInput.class, () -> HttpCodec.parseId("00", "id"));
+        assertThrows(BadInput.class, () -> HttpCodec.parseId("0".repeat(48), "id"));
+        assertEquals(24, HttpCodec.parseId("0001", "id").length);
+    }
+
+    @Test
+    void bodyThatIsNotQuiteTextComesAsBytesInsteadOfLosingThem() throws IOException {
+        // почти ASCII с парой байт Latin-1 в сообщении, помеченном UTF-8: нестрогое декодирование
+        // заменило бы их на U+FFFD, а после DELETE исходных байт уже нигде нет
+        byte[] stored = "order=42;name=José;city=São Paulo".getBytes(StandardCharsets.ISO_8859_1);
+        MQMessage m = Messages.build(stored, DEFAULTS);
+        m.seek(0);
+        HttpCodec.HttpBody body = HttpCodec.httpBody(Messages.parse(m, false), false);
+        assertEquals("application/octet-stream", body.contentType());
+        assertArrayEquals(stored, body.bytes());
+
+        MQMessage ok = Messages.build("José".getBytes(StandardCharsets.UTF_8), DEFAULTS);
+        ok.seek(0);
+        assertEquals("text/plain; charset=utf-8", HttpCodec.httpBody(Messages.parse(ok, false), false).contentType());
     }
 
     // ---------- тело ----------

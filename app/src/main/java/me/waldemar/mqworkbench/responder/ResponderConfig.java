@@ -102,6 +102,7 @@ public record ResponderConfig(
             if (e.getMessage() != null && e.getMessage().startsWith("wiremockUrl")) throw e;
             throw new IllegalArgumentException("wiremockUrl is not a valid URL: " + wiremockUrl);
         }
+        validatePathTemplate();
         if (!CORRELATION_AUTO.equalsIgnoreCase(correlation)
                 && !CORRELATION_MSG_ID.equalsIgnoreCase(correlation)
                 && !CORRELATION_CORR_ID.equalsIgnoreCase(correlation)) {
@@ -114,6 +115,25 @@ public record ResponderConfig(
         if ((replyQueue == null || replyQueue.isBlank()) && Boolean.FALSE.equals(useRequestReplyToQueue)) {
             throw new IllegalArgumentException("Set replyQueue, or leave useRequestReplyToQueue at true so the "
                     + "reply queue can be taken from the request's MQMD ReplyToQ");
+        }
+    }
+
+    /**
+     * Шаблон проверяется сразу: иначе ошибка всплыла бы только на первом сообщении, и каждое сообщение
+     * после трёх «временных» сбоев выбрасывалось бы из очереди без ответа, а стаб так и не вызывался бы.
+     */
+    private void validatePathTemplate() {
+        if (pathTemplate == null) return; // normalized() подставляет дефолт
+        String sample = pathTemplate.replace("{operation}", "x").replace("{queue}", "x");
+        if (sample.contains("{") || sample.contains("}")) {
+            throw new IllegalArgumentException("pathTemplate supports only the {operation} and {queue} "
+                    + "placeholders (case-sensitive), got: " + pathTemplate);
+        }
+        try {
+            java.net.URI.create(wiremockUrl + sample);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("pathTemplate does not make a valid URL path "
+                    + "(spaces and '%' must be percent-encoded), got: " + pathTemplate);
         }
     }
 

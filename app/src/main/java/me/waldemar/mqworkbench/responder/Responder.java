@@ -257,7 +257,9 @@ public class Responder implements Runnable {
         StoredMessage request;
         try {
             request = Messages.parse(raw, false);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
+            // не пропустить ни одно исключение разбора: иначе оно уходит в цикл переподключения,
+            // сообщение откатывается и приходит снова — респондер застревает на нём навсегда
             errors.incrementAndGet();
             lastError = "Unreadable message msgId=" + Messages.hex(raw.messageId) + ": " + e;
             record(DeliveryOutcome.GAVE_UP, 1, null, null, null, null, lastError);
