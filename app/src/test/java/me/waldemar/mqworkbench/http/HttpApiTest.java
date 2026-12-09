@@ -9,16 +9,23 @@ import me.waldemar.mqworkbench.mq.MqConnectionFactory;
 import me.waldemar.mqworkbench.mq.MqService;
 import me.waldemar.mqworkbench.mq.QueueDirectory;
 import me.waldemar.mqworkbench.responder.ResponderManager;
+import me.waldemar.mqworkbench.responder.ResponderStore;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.net.BindException;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -28,6 +35,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -81,6 +89,42 @@ class HttpApiTest {
         HttpResponse<String> r = send(app, "GET", "/openapi.json", null);
         assertEquals(200, r.statusCode(), r.body());
         return JSON.readTree(r.body());
+    }
+
+    @Test
+    void busyPortIsOneClearErrorAndNoResponderStarts(@TempDir Path dir) throws Exception {
+        // второй экземпляр на занятом порту: понятное сообщение вместо трассы Jetty, а респондеры из файла
+        // не запускаются — иначе они успели бы забрать сообщения у первого
+        Path file = Files.writeString(dir.resolve("responders.json"),
+                "[{\"name\": \"orders\", \"requestQueue\": \"ORDERS.REQ\", \"wiremockUrl\": \"http://wiremock:8080\"}]");
+        AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, null);
+        MqConnectionFactory factory = new MqConnectionFactory(cfg);
+        ResponderManager responders = new ResponderManager(factory, new ResponderStore(file));
+        HttpApp http = new HttpApp(cfg, new MqService(factory), new QueueDirectory(factory), responders);
+        String before = Files.readString(file);
+        try (ServerSocket busy = new ServerSocket(0)) {
+            int port = busy.getLocalPort();
+            HttpApp.PortInUse e = assertThrows(HttpApp.PortInUse.class,
+                    () -> responders.startFromStore(() -> http.start(port)));
+            assertEquals("Cannot start: port " + port + " is already in use (another mq-workbench running?). "
+                    + "Stop it, or start with --api-port=<port> (API_PORT).", e.getMessage());
+            assertTrue(responders.list().isEmpty(), "no responder listens on its queue");
+            assertEquals(before, Files.readString(file), "the responders file is not touched");
+        } finally {
+            responders.stopAll();
+        }
+    }
+
+    @Test
+    void onlyAnAddressInUseCountsAsABusyPort() {
+        assertTrue(HttpApp.portInUse(new RuntimeException(new IOException("Failed to bind to 0.0.0.0/0.0.0.0:8080",
+                new BindException("Address already in use")))));
+        assertTrue(HttpApp.portInUse(new BindException("Address already in use: bind")), "Windows");
+        // Javalin и это называет «Port already in use» — но порт тут ни при чём
+        assertFalse(HttpApp.portInUse(new RuntimeException(new IOException("Failed to bind to /10.9.9.9:8080",
+                new BindException("Cannot assign requested address")))));
+        assertFalse(HttpApp.portInUse(new BindException("Permission denied")));
+        assertFalse(HttpApp.portInUse(new RuntimeException("Address already in use")), "only a BindException");
     }
 
     @Nested

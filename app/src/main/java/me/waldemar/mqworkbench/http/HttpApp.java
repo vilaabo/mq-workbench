@@ -21,6 +21,8 @@ import me.waldemar.mqworkbench.mq.QueueDirectory;
 import me.waldemar.mqworkbench.responder.ResponderManager;
 
 import java.io.IOException;
+import java.net.BindException;
+import java.util.Locale;
 
 /**
  * HTTP-приложение: Javalin, OpenAPI/Swagger, доступ, маршруты, ошибки. Не запускается само —
@@ -35,6 +37,17 @@ public final class HttpApp {
     private final ApiSecurity security;
     private final Javalin javalin;
 
+    /** Порт API занят — почти всегда это уже запущенный mq-workbench. Сообщение — готовая строка для лога. */
+    public static final class PortInUse extends RuntimeException {
+        public final int port;
+
+        PortInUse(int port, Throwable cause) {
+            super("Cannot start: port " + port + " is already in use (another mq-workbench running?). "
+                    + "Stop it, or start with --api-port=<port> (API_PORT).", cause);
+            this.port = port;
+        }
+    }
+
     public HttpApp(AppConfig cfg, MqService mq, QueueDirectory directory, ResponderManager responders) {
         this.cfg = cfg;
         this.mq = mq;
@@ -44,6 +57,31 @@ public final class HttpApp {
 
     public Javalin javalin() {
         return javalin;
+    }
+
+    /**
+     * Открывает порт. Занятый порт — {@link PortInUse}; остальные ошибки запуска — как их бросил Javalin.
+     * Javalin заворачивает BindException в свои исключения и называет «Port already in use» любую ошибку
+     * привязки, даже к несуществующему адресу, поэтому причина ищется по цепочке.
+     */
+    public Javalin start(int port) {
+        try {
+            return javalin.start(port);
+        } catch (RuntimeException e) {
+            if (portInUse(e)) throw new PortInUse(port, e);
+            throw e;
+        }
+    }
+
+    static boolean portInUse(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            // «Address already in use» в Linux и macOS, «Address already in use: bind» в Windows
+            if (t instanceof BindException && t.getMessage() != null
+                    && t.getMessage().toLowerCase(Locale.ROOT).contains("in use")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean tokenRequired() {

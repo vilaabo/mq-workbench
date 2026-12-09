@@ -139,23 +139,40 @@ public class ResponderManager {
         return store != null;
     }
 
+    /** Старт сохранённых респондеров без HTTP — для тестов. */
+    void startFromStore() {
+        startFromStore(() -> {});
+    }
+
     /**
-     * Старт сохранённых респондеров. Очереди здесь не проверяются: менеджер очередей может быть ещё
-     * недоступен, а запись из файла не должна пропасть из-за этого.
+     * Старт сохранённых респондеров вокруг открытия HTTP-порта {@code listen}, всё под замком:
+     * файл читается до порта — PUT, успевший раньше загрузки, записал бы в файл только себя и стёр бы
+     * остальные; потоки стартуют после — второй экземпляр с занятым портом не должен забрать ни одного
+     * сообщения у первого. Исключение из listen выходит наружу: потоки не запущены, файл не тронут.
+     * Изменения через API, пришедшие сразу после открытия порта, ждут замка, пока потоки не запущены.
+     *
+     * Очереди здесь не проверяются: менеджер очередей может быть ещё недоступен, а запись из файла
+     * не должна пропасть из-за этого.
      */
-    public void startFromStore() {
-        if (store == null) return;
+    public void startFromStore(Runnable listen) {
         lock.lock();
         try {
-            for (ResponderConfig cfg : store.load(defaultWiremockUrl)) {
-                if (desired.containsKey(cfg.name())) {
-                    log.error("Duplicate responder name '{}' in {} — the later entry is skipped",
-                            cfg.name(), store.file());
-                    continue;
+            List<ResponderConfig> saved = new ArrayList<>();
+            if (store != null) {
+                for (ResponderConfig cfg : store.load(defaultWiremockUrl)) {
+                    if (desired.containsKey(cfg.name())) {
+                        log.error("Duplicate responder name '{}' in {} — the later entry is skipped",
+                                cfg.name(), store.file());
+                        continue;
+                    }
+                    desired.put(cfg.name(), cfg);
+                    saved.add(cfg);
                 }
+            }
+            listen.run();
+            for (ResponderConfig cfg : saved) {
                 // в файле — как задано: без wiremockUrl респондер зовёт WireMock сервиса, каким он стал сейчас
                 Responder r = start(effective(cfg));
-                desired.put(cfg.name(), cfg);
                 log.info("Responder '{}' restored from {}: {} -> {}{}", cfg.name(), store.file(),
                         cfg.requestQueue(), r.config().wiremockUrl(), cfg.wiremockUrl() == null ? " (WIREMOCK_URL)" : "");
             }

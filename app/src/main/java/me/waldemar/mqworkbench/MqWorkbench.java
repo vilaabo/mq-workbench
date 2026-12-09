@@ -62,10 +62,17 @@ public final class MqWorkbench {
             connections.close();
         }, "responders-shutdown"));
 
-        // сначала файл респондеров, потом HTTP: PUT, успевший раньше загрузки, записал бы в файл только
-        // себя и стёр бы остальные. startFromStore не ждёт MQ — только запускает потоки
-        responders.startFromStore();
-        http.javalin().start(cfg.apiPort());
+        // файл респондеров читается до HTTP (PUT, успевший раньше загрузки, стёр бы остальные), а их потоки
+        // стартуют после открытия порта: экземпляр, которому порт не достался, не заберёт чужих сообщений.
+        // startFromStore не ждёт MQ — только запускает потоки
+        try {
+            responders.startFromStore(() -> http.start(cfg.apiPort()));
+        } catch (HttpApp.PortInUse e) {
+            // одна строка вместо трассы Jetty; проверка MQ ещё не запущена, респондеры — тоже
+            log.error(e.getMessage());
+            System.exit(1);
+            return;
+        }
 
         log.info("mq-workbench {} — {} at {}:{} (channel {}), API port {}",
                 BuildInfo.VERSION, cfg.qmgr(), cfg.host(), cfg.port(), cfg.channel(), cfg.apiPort());

@@ -71,6 +71,8 @@ java -jar mq-workbench.jar --host=localhost --port=1414 \
 
 Check it: `curl http://localhost:8080/health/ready` answers `200` once the queue manager is reachable. Open **http://localhost:8080/swagger** (or just http://localhost:8080/) to try every call in the browser. `java -jar mq-workbench.jar --help` lists all options.
 
+`Cannot start: port 8080 is already in use` means another copy (or another program) holds the port: stop it, or start with `--api-port=8081` (`API_PORT`).
+
 **On a shared stand.** [compose.yml](compose.yml) runs the service next to an existing queue manager and WireMock:
 
 ```bash

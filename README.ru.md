@@ -71,6 +71,8 @@ java -jar mq-workbench.jar --host=localhost --port=1414 \
 
 Проверка: `curl http://localhost:8080/health/ready` отвечает `200`, как только менеджер очередей доступен. Откройте **http://localhost:8080/swagger** (или просто http://localhost:8080/) — там любой вызов можно попробовать в браузере. `java -jar mq-workbench.jar --help` выводит все настройки.
 
+`Cannot start: port 8080 is already in use` — порт занят другой копией сервиса (или другой программой): остановите её или запустите с `--api-port=8081` (`API_PORT`).
+
 **На общем стенде.** [compose.yml](compose.yml) запускает сервис рядом с уже существующими менеджером очередей и WireMock:
 
 ```bash

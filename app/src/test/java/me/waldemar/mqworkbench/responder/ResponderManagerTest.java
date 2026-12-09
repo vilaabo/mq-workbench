@@ -110,6 +110,26 @@ class ResponderManagerTest {
     }
 
     @Test
+    void savedRespondersStartOnlyAfterThePortIsOpen() throws Exception {
+        Path file = dir.resolve("responders.json");
+        manager(file).create(config("orders", "ORDERS.REQ"));
+
+        ResponderManager restarted = manager(file);
+        List<String> runningWhileListening = new ArrayList<>();
+        restarted.startFromStore(() -> restarted.list().forEach(s -> runningWhileListening.add(s.name())));
+        assertEquals(List.of(), runningWhileListening, "nothing listens on a queue before the port is bound");
+        assertEquals(List.of("orders"), restarted.list().stream().map(ResponderStatus::name).toList());
+
+        // порт не открылся — исключение наружу, ни один респондер не запущен, файл цел
+        ResponderManager failed = manager(file);
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> failed.startFromStore(() -> { throw new IllegalStateException("port busy"); }));
+        assertEquals("port busy", e.getMessage());
+        assertTrue(failed.list().isEmpty());
+        assertEquals(1, read(file).size());
+    }
+
+    @Test
     void putWithTheSameConfigKeepsTheRunningInstance() {
         ResponderManager m = manager(null);
         ResponderManager.Upsert created = m.put("orders", config(null, "ORDERS.REQ"));
