@@ -6,7 +6,11 @@ import java.util.Map;
 
 /** Одна доставка сообщения респондеру: что пришло, что ответил стаб, куда ушёл ответ и чем всё кончилось. */
 public record JournalEntry(
-        @OpenApiDescription("When the delivery was processed (ISO-8601)")
+        @OpenApiDescription("Number of the entry, growing over the responder's life: a gap means older "
+                + "entries left the journal (it keeps the last 200) or were cleared by reset")
+        long seq,
+
+        @OpenApiDescription("When the delivery was processed")
         String at,
 
         @OpenApiDescription("REPLIED — reply put; SILENCED — the stub answered 204, no reply; "
@@ -64,5 +68,11 @@ public record JournalEntry(
             String queue,
             String queueManager,
             String messageId,
-            String correlationId) {}
+            String correlationId,
+            String messageType,
+            @OpenApiDescription("Properties the stub set on the reply (X-MQ-Usr-*, X-MQ-Prop-*, X-MQ-Properties)")
+            Map<String, String> properties,
+            int bodyLength,
+            @OpenApiDescription("First 2000 characters of the reply body; null for binary bodies")
+            String bodyPreview) {}
 }

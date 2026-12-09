@@ -125,6 +125,55 @@ class HttpCodecTest {
         assertThrows(BadInput.class, () -> HttpCodec.parseId("", "id"));
         assertThrows(BadInput.class, () -> HttpCodec.parseId("next", "id"));
         assertThrows(BadInput.class, () -> HttpCodec.parseId("A".repeat(50), "id"));
+        // MQMI_NONE/MQCI_NONE при поиске совпадают с любым сообщением
+        assertThrows(BadInput.class, () -> HttpCodec.parseId("00", "id"));
+        assertThrows(BadInput.class, () -> HttpCodec.parseId("0".repeat(48), "id"));
+        assertEquals(24, HttpCodec.parseId("0001", "id").length);
+        // JMS-форма из логов приложения
+        String jms = "ID:414d5120514d31202020202020202020a1b2c3d4e5f60718";
+        assertArrayEquals(HttpCodec.parseId(jms.substring(3), "id"), HttpCodec.parseId(jms, "id"));
+        assertArrayEquals(HttpCodec.parseId("AB", "id"), HttpCodec.parseId("id:AB", "id"));
+        assertArrayEquals(Messages.fromHex("AB"),
+                HttpCodec.parsePutOptions(headers("X-MQ-Correlation-Id", "ID:AB")).correlationId());
+    }
+
+    @Test
+    void persistenceAndExpiryTakeNamesAndUnits() {
+        assertEquals(1, HttpCodec.parsePutOptions(headers("X-MQ-Persistence", "PERSISTENT")).persistence());
+        assertEquals(0, HttpCodec.parsePutOptions(headers("X-MQ-Persistence", "not_persistent")).persistence());
+        assertEquals(2, HttpCodec.parsePutOptions(headers("X-MQ-Persistence", "MQPER_PERSISTENCE_AS_Q_DEF")).persistence());
+        assertEquals(1, HttpCodec.parsePutOptions(headers("X-MQ-Persistence", "1")).persistence());
+        BadInput e = assertThrows(BadInput.class,
+                () -> HttpCodec.parsePutOptions(headers("X-MQ-Persistence", "yes")));
+        assertTrue(e.getMessage().contains("PERSISTENT (1)"), e.getMessage());
+
+        assertEquals(300, HttpCodec.parseExpiry("300"));
+        assertEquals(300, HttpCodec.parseExpiry("30s"));
+        assertEquals(5, HttpCodec.parseExpiry("500ms"));
+        assertEquals(3000, HttpCodec.parseExpiry("5m"));
+        assertEquals(36_000, HttpCodec.parseExpiry("1H"));
+        assertEquals(-1, HttpCodec.parseExpiry("unlimited"));
+        assertEquals(-1, HttpCodec.parseExpiry("-1"));
+        assertThrows(BadInput.class, () -> HttpCodec.parseExpiry("150ms"), "not a whole number of tenths");
+        assertThrows(BadInput.class, () -> HttpCodec.parseExpiry("0s"));
+        assertThrows(BadInput.class, () -> HttpCodec.parseExpiry("30 sec"));
+        assertThrows(BadInput.class, () -> HttpCodec.parseExpiry("999999999h"));
+    }
+
+    @Test
+    void bodyThatIsNotQuiteTextComesAsBytesInsteadOfLosingThem() throws IOException {
+        // почти ASCII с парой байт Latin-1 в сообщении, помеченном UTF-8: нестрогое декодирование
+        // заменило бы их на U+FFFD, а после DELETE исходных байт уже нигде нет
+        byte[] stored = "order=42;name=José;city=São Paulo".getBytes(StandardCharsets.ISO_8859_1);
+        MQMessage m = Messages.build(stored, DEFAULTS);
+        m.seek(0);
+        HttpCodec.HttpBody body = HttpCodec.httpBody(Messages.parse(m, false), false);
+        assertEquals("application/octet-stream", body.contentType());
+        assertArrayEquals(stored, body.bytes());
+
+        MQMessage ok = Messages.build("José".getBytes(StandardCharsets.UTF_8), DEFAULTS);
+        ok.seek(0);
+        assertEquals("text/plain; charset=utf-8", HttpCodec.httpBody(Messages.parse(ok, false), false).contentType());
     }
 
     // ---------- тело ----------

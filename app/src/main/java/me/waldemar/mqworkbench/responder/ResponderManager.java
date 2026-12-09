@@ -7,13 +7,23 @@ import me.waldemar.mqworkbench.mq.MqConnectionFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 
 /**
  * Реестр респондеров: создание, замена, остановка, статистика. Изменения сериализуются одним замком
@@ -36,8 +46,12 @@ public class ResponderManager {
             MQConstants.MQRC_UNKNOWN_ALIAS_BASE_Q, MQConstants.MQRC_OBJECT_NAME_ERROR);
 
     public static class Conflict extends RuntimeException {
-        Conflict(String message) {
+        /** Прежний респондер с этим именем ещё останавливается: повтор через несколько секунд пройдёт. */
+        public final boolean stopping;
+
+        Conflict(String message, boolean stopping) {
             super(message);
+            this.stopping = stopping;
         }
     }
 
@@ -59,6 +73,15 @@ public class ResponderManager {
         void check(String queue) throws Exception;
     }
 
+    /** Отвечает ли WireMock: null — да, иначе что не так. В тестах подменяется. */
+    interface StubProbe {
+        String problem(String wiremockUrl);
+    }
+
+    /** Сколько ждать ответа WireMock при создании респондера. */
+    static final Duration STUB_CHECK_TIMEOUT = Duration.ofSeconds(2);
+    private static final HttpClient STUB_CHECK = HttpClient.newBuilder().connectTimeout(STUB_CHECK_TIMEOUT).build();
+
     public record Upsert(ResponderStatus status, boolean created) {}
 
     public record Deletion(ResponderStatus status, boolean stopped) {}
@@ -66,6 +89,7 @@ public class ResponderManager {
     private final MqConnectionFactory mqFactory;
     private final ResponderStore store;
     private final QueueProbe probe;
+    private final StubProbe stubProbe;
     private final Map<String, Responder> running = new ConcurrentHashMap<>();
     /** Что должно работать (и что пишется в файл); под lock. */
     private final Map<String, ResponderConfig> desired = new LinkedHashMap<>();
@@ -78,13 +102,19 @@ public class ResponderManager {
                     MQConstants.MQOO_INPUT_AS_Q_DEF | MQConstants.MQOO_FAIL_IF_QUIESCING);
             q.close();
             return null;
-        }));
+        }), ResponderManager::checkWiremock);
     }
 
+    /** Для тестов: WireMock не проверяется. */
     ResponderManager(MqConnectionFactory mqFactory, ResponderStore store, QueueProbe probe) {
+        this(mqFactory, store, probe, url -> null);
+    }
+
+    ResponderManager(MqConnectionFactory mqFactory, ResponderStore store, QueueProbe probe, StubProbe stubProbe) {
         this.mqFactory = mqFactory;
         this.store = store;
         this.probe = probe;
+        this.stubProbe = stubProbe;
     }
 
     boolean persistent() {
@@ -115,28 +145,39 @@ public class ResponderManager {
         }
     }
 
-    /** POST: только создание; занятое имя — 409. */
+    /** POST и PUT с If-None-Match: *: только создание; занятое имя — {@link Conflict}. */
     public ResponderStatus create(ResponderConfig raw) {
         ResponderConfig cfg = prepare(raw);
+        List<String> warnings = new ArrayList<>();
+        // до замка: WireMock может думать до двух секунд, другие изменения ждать этого не должны
+        String stub = stubProbe.problem(cfg.wiremockUrl());
         lock.lock();
         try {
             Responder existing = running.get(cfg.name());
             if (existing != null && existing.stopping()) {
                 throw new Conflict("The previous responder '" + cfg.name() + "' is still stopping; "
-                        + "repeat the request in a few seconds");
+                        + "repeat the request in a few seconds", true);
             }
             if (existing != null) {
                 throw new Conflict("A responder named '" + cfg.name() + "' already exists; "
-                        + "use PUT /responders/" + cfg.name() + " to replace it");
+                        + "use PUT /responders/" + cfg.name() + " to replace it", false);
             }
-            probe(cfg.requestQueue());
+            addIfPresent(warnings, probe(cfg.requestQueue()));
+            addIfPresent(warnings, sharedQueue(cfg));
+            addIfPresent(warnings, stub);
             Responder r = start(cfg);
             desired.put(cfg.name(), cfg);
             persist();
-            return r.status();
+            return r.status().withWarnings(warnings);
         } finally {
             lock.unlock();
         }
+    }
+
+    /** PUT с If-None-Match: * — создать, только если такого ещё нет. */
+    public ResponderStatus createOnly(String name, ResponderConfig raw) {
+        requireSameName(name, raw);
+        return create(raw.withName(name));
     }
 
     /**
@@ -144,33 +185,37 @@ public class ResponderManager {
      * сохраняются), поэтому PUT можно звать в подготовке каждого теста.
      */
     public Upsert put(String name, ResponderConfig raw) {
-        if (raw.name() != null && !raw.name().isBlank() && !raw.name().equals(name)) {
-            throw new IllegalArgumentException("Responder name in the body ('" + raw.name()
-                    + "') differs from the one in the URL ('" + name + "')");
-        }
+        requireSameName(name, raw);
         ResponderConfig cfg = prepare(raw.withName(name));
+        List<String> warnings = new ArrayList<>();
+        String stub = stubProbe.problem(cfg.wiremockUrl());
         lock.lock();
         try {
             Responder existing = running.get(name);
             if (existing != null && existing.stopping()) {
                 throw new Conflict("The previous responder '" + name + "' is still stopping; "
-                        + "repeat the request in a few seconds");
+                        + "repeat the request in a few seconds", true);
             }
             if (existing != null && existing.config().equals(cfg)) {
-                return new Upsert(existing.status(), false);
+                // уже работает: очередь не перепроверяем (её состояние видно в state), остальное — да
+                addIfPresent(warnings, sharedQueue(cfg));
+                addIfPresent(warnings, stub);
+                return new Upsert(existing.status().withWarnings(warnings), false);
             }
-            probe(cfg.requestQueue());
+            addIfPresent(warnings, probe(cfg.requestQueue()));
+            addIfPresent(warnings, sharedQueue(cfg));
+            addIfPresent(warnings, stub);
             if (existing != null) {
                 existing.stop();
                 if (!existing.awaitTermination(STOP_TIMEOUT_MS)) {
                     throw new Conflict("The previous responder '" + name + "' did not stop within "
-                            + STOP_TIMEOUT_MS / 1000 + " s; repeat the request in a few seconds");
+                            + STOP_TIMEOUT_MS / 1000 + " s; repeat the request in a few seconds", true);
                 }
             }
             Responder r = start(cfg);
             desired.put(name, cfg);
             persist();
-            return new Upsert(r.status(), existing == null);
+            return new Upsert(r.status().withWarnings(warnings), existing == null);
         } finally {
             lock.unlock();
         }
@@ -191,8 +236,13 @@ public class ResponderManager {
 
     /** null, если респондера с таким именем нет. */
     public List<JournalEntry> journal(String name, int limit) {
+        return journal(name, limit, e -> true);
+    }
+
+    /** Подходящие записи, новые первыми; null, если респондера с таким именем нет. */
+    public List<JournalEntry> journal(String name, int limit, Predicate<JournalEntry> filter) {
         Responder r = running.get(name);
-        return r == null ? null : r.journal(limit);
+        return r == null ? null : r.journal(limit, filter);
     }
 
     /** Обнуляет статистику и журнал; null, если респондера нет. */
@@ -244,16 +294,86 @@ public class ResponderManager {
         return r;
     }
 
-    private void probe(String queue) {
+    /** null — очередь открывается; предупреждение — проверить сейчас нельзя; QueueRejected — не годится. */
+    private String probe(String queue) {
+        String why;
         try {
             probe.check(queue);
+            return null;
+        } catch (MqConnectionFactory.ConnectFailed e) {
+            // 2035 при подключении — учётные данные сервиса, а не права на очередь: очередь не проверить
+            why = e.explanation();
         } catch (MQException e) {
             if (PERMANENT_QUEUE_ERRORS.contains(e.reasonCode)) throw new QueueRejected(queue, e);
-            log.warn("Cannot check requestQueue {} now ({}); the responder starts anyway and keeps retrying",
-                    queue, MQConstants.lookup(e.reasonCode, "MQRC_.*"));
+            why = MQConstants.lookup(e.reasonCode, "MQRC_.*");
         } catch (Exception e) {
-            log.warn("Cannot check requestQueue {} now ({}); the responder starts anyway and keeps retrying",
-                    queue, e.toString());
+            why = e.toString();
+        }
+        log.warn("Cannot check requestQueue {} now ({}); the responder starts anyway and keeps retrying", queue, why);
+        return "requestQueue " + queue + " could not be checked now: " + why + " The responder is saved and "
+                + "keeps trying; see its state and lastError.";
+    }
+
+    /** Под lock. Два слушателя одной очереди делят сообщения — почти всегда это ошибка в имени очереди. */
+    private String sharedQueue(ResponderConfig cfg) {
+        for (ResponderConfig other : desired.values()) {
+            if (!other.name().equals(cfg.name()) && other.requestQueue().equals(cfg.requestQueue())) {
+                return "Responder '" + other.name() + "' also listens on " + cfg.requestQueue()
+                        + ": the two share its messages, each gets only some of them.";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * GET {wiremockUrl}/__admin/health не дольше двух секунд. Любой HTTP-ответ, хоть 404 у старого WireMock,
+     * значит, что адрес верный; предупреждение — только если не ответил никто.
+     */
+    static String checkWiremock(String wiremockUrl) {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(wiremockUrl + "/__admin/health"))
+                .timeout(STUB_CHECK_TIMEOUT).GET().build();
+        String why;
+        try {
+            STUB_CHECK.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+                    .get(STUB_CHECK_TIMEOUT.toMillis() + 500, TimeUnit.MILLISECONDS);
+            return null;
+        } catch (TimeoutException e) {
+            why = "no answer within " + STUB_CHECK_TIMEOUT.toSeconds() + " s";
+        } catch (ExecutionException e) {
+            why = describeNetworkError(e.getCause());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+        return "WireMock at " + wiremockUrl + " did not answer (" + why + "). The responder is saved; requests "
+                + "wait in the queue (state STUB_UNAVAILABLE) until WireMock answers.";
+    }
+
+    /** HttpClient заворачивает причину в ConnectException: сначала ищем конкретную, потом общую. */
+    private static String describeNetworkError(Throwable e) {
+        boolean connect = false;
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.net.http.HttpTimeoutException) {
+                return "no answer within " + STUB_CHECK_TIMEOUT.toSeconds() + " s";
+            }
+            if (t instanceof java.nio.channels.UnresolvedAddressException
+                    || t instanceof java.net.UnknownHostException) {
+                return "the host name does not resolve";
+            }
+            connect |= t instanceof java.net.ConnectException;
+        }
+        if (connect) return "connection refused";
+        return e == null ? "unknown error" : e.toString();
+    }
+
+    private static void addIfPresent(List<String> list, String warning) {
+        if (warning != null) list.add(warning);
+    }
+
+    private static void requireSameName(String name, ResponderConfig raw) {
+        if (raw.name() != null && !raw.name().isBlank() && !raw.name().equals(name)) {
+            throw new IllegalArgumentException("Responder name in the body ('" + raw.name()
+                    + "') differs from the one in the URL ('" + name + "')");
         }
     }
 

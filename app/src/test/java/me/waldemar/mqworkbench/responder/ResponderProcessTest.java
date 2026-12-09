@@ -18,10 +18,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -158,6 +162,44 @@ class ResponderProcessTest {
         assertEquals("CLIENT.REPLY.Q", e.reply().queue());
         assertEquals("CreateOrder", e.operation());
         assertEquals("{\"orderId\":42}", e.request().bodyPreview());
+        // в журнале — и что ушло в ответ: тело и свойства, которые поставил стаб
+        assertEquals("{\"result\":\"approved\"}", e.reply().bodyPreview());
+        assertEquals(Map.of("operation", "CreateOrderResponse"), e.reply().properties());
+        assertEquals("REPLY", e.reply().messageType());
+        assertEquals(1, e.seq());
+    }
+
+    @Test
+    void messageWithAnUnparsableTypedPropertyIsStillAnswered() throws Exception {
+        // раньше NumberFormatException из парсера IBM уходил в цикл переподключения: сообщение
+        // откатывалось и приходило снова — респондер застревал на нём навсегда
+        stub = respond(200, "<ok/>", "Content-Type", "application/xml");
+        byte[] folder = "<usr><operation>CreateOrder</operation><n dt='i4'>abc</n></usr>"
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] padded = Arrays.copyOf(folder, (folder.length + 3) / 4 * 4);
+        Arrays.fill(padded, folder.length, padded.length, (byte) ' ');
+        MQMessage m = new MQMessage();
+        m.format = MQConstants.MQFMT_RF_HEADER_2;
+        m.characterSet = 1208;
+        m.messageType = MQConstants.MQMT_REQUEST;
+        m.messageId = MSG_ID;
+        m.replyToQueueName = "CLIENT.REPLY.Q";
+        m.writeString(MQConstants.MQRFH_STRUC_ID);
+        m.writeInt(MQConstants.MQRFH_VERSION_2);
+        m.writeInt(MQConstants.MQRFH_STRUC_LENGTH_FIXED_2 + 4 + padded.length);
+        m.writeInt(m.encoding);
+        m.writeInt(1208);
+        m.writeString(MQConstants.MQFMT_STRING);
+        m.writeInt(MQConstants.MQRFH_NONE);
+        m.writeInt(1208);
+        m.writeInt(padded.length);
+        m.write(padded);
+        m.write("{}".getBytes(StandardCharsets.UTF_8));
+        m.seek(0);
+
+        assertEquals(Disposition.COMMIT, responder().process(m, capture()));
+        assertEquals(List.of("/mq/CreateOrder"), paths);
+        assertEquals(1, sent.size(), "the reply was sent");
     }
 
     @Test
@@ -325,6 +367,50 @@ class ResponderProcessTest {
                 paths.get(0));
         assertTrue(headers.get(0).getFirst("X-MQ-Encoded-Headers").contains("X-MQ-Operation"));
         assertEquals(DeliveryOutcome.REPLIED, r.journal(1).get(0).outcome());
+    }
+
+    @Test
+    void stubResponseHeaderNamesKeepTheirCase() throws Exception {
+        // MQ-свойства чувствительны к регистру. JDK HttpServer сам переписывает имена заголовков
+        // (X-mq-usr-orderstatus), поэтому этот стаб пишет ответ байтами — как его пишет WireMock
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread.ofVirtual().start(() -> {
+                try (Socket s = server.accept()) {
+                    readRequest(s.getInputStream());
+                    s.getOutputStream().write(("HTTP/1.1 200 OK\r\n"
+                            + "Content-Type: application/json\r\n"
+                            + "X-MQ-Usr-orderStatus: ACCEPTED\r\n"
+                            + "Content-Length: 2\r\n"
+                            + "Connection: close\r\n\r\n{}").getBytes(StandardCharsets.US_ASCII));
+                } catch (IOException ignored) {
+                    // тест увидит, что ответа нет
+                }
+            });
+            Responder r = responder("http://127.0.0.1:" + server.getLocalPort(), "R.Q", 2);
+
+            assertEquals(Disposition.COMMIT, r.process(request(), capture()));
+
+            StoredMessage reply = parsed((MQMessage) sent.get(0)[0]);
+            assertEquals(Map.of("orderStatus", "ACCEPTED"), reply.properties());
+            assertEquals(Map.of("orderStatus", "ACCEPTED"), r.journal(1).get(0).reply().properties());
+        }
+    }
+
+    /** Читает HTTP-запрос целиком: заголовки до пустой строки и тело по Content-Length. */
+    private static void readRequest(InputStream in) throws IOException {
+        StringBuilder head = new StringBuilder();
+        while (!head.toString().endsWith("\r\n\r\n")) {
+            int b = in.read();
+            if (b < 0) return;
+            head.append((char) b);
+        }
+        int length = 0;
+        for (String line : head.toString().split("\r\n")) {
+            if (line.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) {
+                length = Integer.parseInt(line.substring("content-length:".length()).trim());
+            }
+        }
+        in.readNBytes(length);
     }
 
     @Test

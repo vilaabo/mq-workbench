@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import me.waldemar.mqworkbench.config.AppConfig;
+
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -41,8 +43,10 @@ final class OpenApiDocs {
                     + "`X-MQ-Prop-<folder.name>`, and all of them together `X-MQ-Properties` (a JSON object whose "
                     + "names keep their case). Non-ASCII values are URL-encoded and listed in "
                     + "`X-MQ-Encoded-Headers`, in both directions.\n\n"
-                    + "MQ errors come with the symbolic reason name in `details` (MQRC_UNKNOWN_OBJECT_NAME): the "
-                    + "client's fault is 400/404/409/413, permissions 403, the queue manager 502, anything else 500."},
+                    + "Every error has a stable `code` for scripts (QUEUE_NOT_FOUND, NO_MESSAGE, "
+                    + "QMGR_UNAVAILABLE …); MQ errors also carry the symbolic reason name in `details` "
+                    + "(MQRC_UNKNOWN_OBJECT_NAME). The client's fault is 400/404/409/413, permissions 403, the "
+                    + "queue manager 502, anything else 500."},
             {"responders", "A responder is a listener that stands in for an MQ integration: every message from "
                     + "`requestQueue` goes to WireMock as `POST {wiremockUrl}{pathTemplate}` — `{operation}` is the "
                     + "value of the `operationProperty` RFH2 property, `{queue}` the request queue — and the stub's "
@@ -67,30 +71,51 @@ final class OpenApiDocs {
                     + "`/health/live` — the service is running, `/health/ready` — the queue manager answers too."}
     };
 
-    /** Заголовок X-MQ-*: имя, тип, описание, пример. */
-    private record HeaderDoc(String name, String type, String description, String example) {}
+    /** Заголовок X-MQ-*: имя, схема (JSON), описание. */
+    private record HeaderDoc(String name, String schema, String description) {}
 
-    /** Заголовки, которые принимает отправка сообщения (POST /queues/{queue}/messages и /rpc). */
+    private static final String STRING = "{\"type\":\"string\"}";
+    private static final String INTEGER = "{\"type\":\"integer\"}";
+    /** MsgId/CorrelId в hex: до 24 байт; на входе принимается и JMS-префикс ID:. */
+    private static final String HEX_ID_SCHEMA = "{\"type\":\"string\",\"pattern\":\"^[0-9A-Fa-f]{1,48}$\"}";
+    private static final String HEX_ID_INPUT = "{\"type\":\"string\",\"pattern\":\"^(ID:)?[0-9A-Fa-f]{1,48}$\"}";
+
+    /**
+     * Заголовки, которые принимает отправка сообщения (POST /queues/{queue}/messages и /rpc). Без примеров:
+     * Swagger UI подставляет пример в поле как значение, и он ушёл бы в сообщение.
+     */
     private static final List<HeaderDoc> REQUEST_HEADERS = List.of(
-            new HeaderDoc("X-MQ-Message-Type", "string",
-                    "DATAGRAM (default) / REQUEST / REPLY / REPORT, or a numeric MQMT value", "DATAGRAM"),
-            new HeaderDoc("X-MQ-Format", "string", "Body format, up to 8 characters; NONE = binary (default MQSTR)",
-                    "MQSTR"),
-            new HeaderDoc("X-MQ-Character-Set", "integer", "Body CCSID (default 1208 = UTF-8)", "1208"),
-            new HeaderDoc("X-MQ-Encoding", "integer", "MQMD Encoding (default: native)", null),
-            new HeaderDoc("X-MQ-Message-Id", "string", "Hex, up to 48 characters; MQ generates one when omitted", null),
-            new HeaderDoc("X-MQ-Correlation-Id", "string", "Hex, up to 48 characters", null),
-            new HeaderDoc("X-MQ-Reply-To-Queue", "string", "MQMD ReplyToQ; MQ requires it for REQUEST", null),
-            new HeaderDoc("X-MQ-Reply-To-Queue-Manager", "string", "MQMD ReplyToQMgr", null),
-            new HeaderDoc("X-MQ-Priority", "integer", "0–9 (default: queue default)", null),
-            new HeaderDoc("X-MQ-Persistence", "integer", "0 not persistent, 1 persistent, 2 queue default", null),
-            new HeaderDoc("X-MQ-Expiry", "integer", "Tenths of a second; -1 = unlimited (default)", null),
-            new HeaderDoc("X-MQ-Properties", "string",
-                    "RFH2 properties as one JSON object; dotted keys go to their own folder (jms.Dst). Wins over "
-                            + "X-MQ-Usr-<name> / X-MQ-Prop-<folder.name> headers with the same name in any case",
-                    "{\"operation\":\"CreateOrder\"}"),
-            new HeaderDoc("X-MQ-Encoded-Headers", "string",
-                    "Names of headers whose values are URL-encoded — as reading a message returns them", null));
+            new HeaderDoc("X-MQ-Message-Type", STRING,
+                    "DATAGRAM (default) / REQUEST / REPLY / REPORT, or a numeric MQMT value"),
+            new HeaderDoc("X-MQ-Format", "{\"type\":\"string\",\"maxLength\":8}",
+                    "Body format, up to 8 characters, e.g. MQSTR (default) or NONE for binary"),
+            new HeaderDoc("X-MQ-Character-Set", INTEGER, "Body CCSID (default 1208 = UTF-8)"),
+            new HeaderDoc("X-MQ-Encoding", INTEGER, "MQMD Encoding (default: native)"),
+            new HeaderDoc("X-MQ-Message-Id", HEX_ID_INPUT, "Hex, up to 48 characters (a JMS-style `ID:` prefix "
+                    + "is accepted); MQ generates one when omitted"),
+            new HeaderDoc("X-MQ-Correlation-Id", HEX_ID_INPUT, "Hex, up to 48 characters (a JMS-style `ID:` prefix "
+                    + "is accepted)"),
+            new HeaderDoc("X-MQ-Reply-To-Queue", STRING, "MQMD ReplyToQ; MQ requires it for REQUEST"),
+            new HeaderDoc("X-MQ-Reply-To-Queue-Manager", STRING, "MQMD ReplyToQMgr"),
+            new HeaderDoc("X-MQ-Priority", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}",
+                    "0–9 (default: queue default)"),
+            new HeaderDoc("X-MQ-Persistence",
+                    "{\"type\":\"string\",\"enum\":[\"NOT_PERSISTENT\",\"PERSISTENT\",\"AS_Q_DEF\",\"0\",\"1\",\"2\"]}",
+                    "NOT_PERSISTENT (0), PERSISTENT (1) or AS_Q_DEF (2, the queue default; default)"),
+            new HeaderDoc("X-MQ-Expiry", STRING,
+                    "How long the message lives: tenths of a second as in MQMD (300 = 30 s), or with a unit — "
+                            + "`500ms`, `30s`, `5m`, `1h`; `-1` or `unlimited` (default)"),
+            new HeaderDoc("X-MQ-Properties", STRING,
+                    "RFH2 properties as one JSON object, e.g. `{\"operation\":\"CreateOrder\"}`; dotted keys go to "
+                            + "their own folder (jms.Dst). Wins over X-MQ-Usr-<name> / X-MQ-Prop-<folder.name> "
+                            + "headers with the same name in any case"),
+            new HeaderDoc("X-MQ-Encoded-Headers", STRING,
+                    "Names of headers whose values are URL-encoded — as reading a message returns them"));
+
+    /** Имена документированных заголовков отправки — тест сверяет их с тем, что принимает HttpCodec. */
+    static List<String> requestHeaderNames() {
+        return REQUEST_HEADERS.stream().map(HeaderDoc::name).toList();
+    }
 
     /** Для /rpc два заголовка значат другое: умолчания берутся из параметров вызова. */
     private static final Map<String, String> RPC_HEADER_DESCRIPTIONS = Map.of(
@@ -98,31 +123,79 @@ final class OpenApiDocs {
             "X-MQ-Reply-To-Queue", "MQMD ReplyToQ; `replyQueue` by default — override if the integration must "
                     + "answer elsewhere");
 
-    /** Заголовки ответа с сообщением (чтение, изъятие, ответ /rpc). */
+    /**
+     * Заголовки ответа с сообщением (чтение, изъятие, ответ /rpc). X-MQ-Usr-*, X-MQ-Prop-* — в описании
+     * X-MQ-Properties: имя заголовка с {name} инструменты приняли бы за буквальное.
+     */
     private static final List<HeaderDoc> RESPONSE_HEADERS = List.of(
-            new HeaderDoc("X-MQ-Message-Id", "string", "MsgId in hex", null),
-            new HeaderDoc("X-MQ-Correlation-Id", "string", "CorrelId in hex", null),
-            new HeaderDoc("X-MQ-Message-Type", "string", "DATAGRAM / REQUEST / REPLY / REPORT", null),
-            new HeaderDoc("X-MQ-Format", "string", "Format of the body itself, e.g. MQSTR", null),
-            new HeaderDoc("X-MQ-Mqmd-Format", "string", "MQMD format on the wire: MQHRF2 with an RFH2, MQDEAD for "
-                    + "dead-letter messages", null),
-            new HeaderDoc("X-MQ-Character-Set", "integer", "Body CCSID", null),
-            new HeaderDoc("X-MQ-Encoding", "integer", "MQMD Encoding", null),
-            new HeaderDoc("X-MQ-Priority", "integer", "0–9", null),
-            new HeaderDoc("X-MQ-Persistence", "integer", "0 or 1", null),
-            new HeaderDoc("X-MQ-Expiry", "integer", "Tenths of a second; -1 = unlimited", null),
-            new HeaderDoc("X-MQ-Put-DateTime", "string", "Put time, ISO-8601", null),
-            new HeaderDoc("X-MQ-Reply-To-Queue", "string", "MQMD ReplyToQ", null),
-            new HeaderDoc("X-MQ-Reply-To-Queue-Manager", "string", "MQMD ReplyToQMgr", null),
-            new HeaderDoc("X-MQ-User-Id", "string", "MQMD UserIdentifier", null),
-            new HeaderDoc("X-MQ-Put-Appl-Name", "string", "MQMD PutApplName", null),
-            new HeaderDoc("X-MQ-Usr-{name}", "string", "One per usr-folder property", null),
-            new HeaderDoc("X-MQ-Prop-{folder.name}", "string", "One per property of another folder (jms.*, mcd.*, "
-                    + "dlh.* for dead-letter messages)", null),
-            new HeaderDoc("X-MQ-Properties", "string", "All properties as one JSON object, names case-exact", null),
-            new HeaderDoc("X-MQ-Encoded-Headers", "string", "Headers whose values are URL-encoded (non-ASCII)", null),
-            new HeaderDoc("X-MQ-Properties-Omitted", "string", "Present when the properties did not fit the header "
-                    + "budget; the browse endpoint has them all", null));
+            new HeaderDoc("X-MQ-Message-Id", HEX_ID_SCHEMA, "MsgId in hex"),
+            new HeaderDoc("X-MQ-Correlation-Id", HEX_ID_SCHEMA, "CorrelId in hex"),
+            new HeaderDoc("X-MQ-Message-Type", STRING, "DATAGRAM / REQUEST / REPLY / REPORT, or the number"),
+            new HeaderDoc("X-MQ-Format", STRING, "Format of the body itself, e.g. MQSTR"),
+            new HeaderDoc("X-MQ-Mqmd-Format", STRING, "MQMD format on the wire: MQHRF2 with an RFH2, MQDEAD for "
+                    + "dead-letter messages"),
+            new HeaderDoc("X-MQ-Character-Set", INTEGER, "Body CCSID"),
+            new HeaderDoc("X-MQ-Encoding", INTEGER, "MQMD Encoding"),
+            new HeaderDoc("X-MQ-Priority", INTEGER, "0–9"),
+            new HeaderDoc("X-MQ-Persistence", INTEGER, "0 or 1"),
+            new HeaderDoc("X-MQ-Expiry", INTEGER, "Tenths of a second; -1 = unlimited"),
+            new HeaderDoc("X-MQ-Put-DateTime", "{\"type\":\"string\",\"format\":\"date-time\"}", "Put time"),
+            new HeaderDoc("X-MQ-Reply-To-Queue", STRING, "MQMD ReplyToQ"),
+            new HeaderDoc("X-MQ-Reply-To-Queue-Manager", STRING, "MQMD ReplyToQMgr"),
+            new HeaderDoc("X-MQ-User-Id", STRING, "MQMD UserIdentifier"),
+            new HeaderDoc("X-MQ-Put-Appl-Name", STRING, "MQMD PutApplName"),
+            new HeaderDoc("X-MQ-Properties", STRING, "All properties as one JSON object, names case-exact. Each "
+                    + "property also comes as its own header: `X-MQ-Usr-<name>` for the usr folder, "
+                    + "`X-MQ-Prop-<folder.name>` for other folders (jms.*, mcd.*, dlh.* for dead-letter messages)"),
+            new HeaderDoc("X-MQ-Encoded-Headers", STRING, "Headers whose values are URL-encoded (non-ASCII)"),
+            new HeaderDoc("X-MQ-Properties-Omitted", STRING, "Present when the properties did not fit the header "
+                    + "budget; the browse endpoint has them all"));
+
+    /**
+     * Ограничения query- и path-параметров: Swagger UI проверяет их до отправки, генераторы клиентов
+     * переносят в код. Ключ — «operationId.имя» или просто имя для всех операций. Значения — из констант
+     * обработчиков, чтобы не разойтись с проверкой.
+     */
+    private static final Map<String, String> PARAMETER_SCHEMAS = Map.ofEntries(
+            Map.entry("browseMessages.limit", range(1, QueueRoutes.MAX_BROWSE_LIMIT, QueueRoutes.DEFAULT_BROWSE_LIMIT)),
+            Map.entry("getResponderJournal.limit",
+                    range(1, me.waldemar.mqworkbench.responder.Responder.JOURNAL_CAPACITY,
+                            ResponderRoutes.DEFAULT_JOURNAL_LIMIT)),
+            Map.entry("waitSeconds", range(0, QueueRoutes.MAX_WAIT_SECONDS, 0)),
+            Map.entry("timeoutSeconds", range(1, QueueRoutes.MAX_WAIT_SECONDS, QueueRoutes.DEFAULT_RPC_TIMEOUT_SECONDS)),
+            Map.entry("correlation", "{\"type\":\"string\",\"enum\":[\"msgId\",\"corrId\"],\"default\":\"msgId\"}"),
+            Map.entry("includeSystem", "{\"type\":\"boolean\",\"default\":false}"),
+            Map.entry("raw", "{\"type\":\"boolean\",\"default\":false}"),
+            Map.entry("after", HEX_ID_INPUT),
+            Map.entry("correlationId", HEX_ID_INPUT),
+            Map.entry("messageId", "{\"type\":\"string\",\"pattern\":\"^(next|(ID:)?[0-9A-Fa-f]{1,48})$\"}"),
+            Map.entry("listQueues.name", STRING),
+            Map.entry("getResponderJournal.messageId", HEX_ID_INPUT),
+            // имя респондера в пути
+            Map.entry("name", "{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$\"}"));
+
+    /** Поля схем, которые процессор аннотаций описать не может: перечисления в строковых полях, даты. */
+    private static final String CORRELATION_ENUM = "{\"enum\":[\"auto\",\"msgId\",\"corrId\"]}";
+    private static final String DATE_TIME = "{\"format\":\"date-time\"}";
+    private static final Map<String, String> PROPERTY_SCHEMAS = Map.of(
+            "ResponderConfig.correlation", CORRELATION_ENUM,
+            "ResponderStatus.correlation", CORRELATION_ENUM,
+            "ResponderStatus.state", "{\"enum\":" + enumNames(me.waldemar.mqworkbench.responder.Responder.State.values()) + "}",
+            "ResponderStatus.lastActivityAt", DATE_TIME,
+            "ResponderStatus.startedAt", DATE_TIME,
+            "JournalEntry.at", DATE_TIME,
+            "MessageSummary.putDateTime", DATE_TIME);
+
+    /** «null when …», «null for …» в описании поля — поле может быть null, и схема должна это разрешать. */
+    private static final java.util.regex.Pattern MAY_BE_NULL =
+            java.util.regex.Pattern.compile("\\bnull (when|for|through|until|if|unless)\\b");
+
+    /** Устаревшие операции: дата, с которой они устарели (RFC 9745), и замена. */
+    static final String DEPRECATED_SINCE = "@1796428800"; // 2026-12-05
+
+    /** operationsSorter Swagger UI (JS как есть): устаревшие операции — в конец, порядок остальных не меняется. */
+    static final String DEPRECATED_LAST = "(a, b) => (a.get('operation').get('deprecated') === true) "
+            + "- (b.get('operation').get('deprecated') === true)";
 
     /** Операции, которые кладут сообщение, и те, что отдают его в ответе. */
     private static final Set<String> PUTS_MESSAGE = Set.of("putMessage", "requestReply");
@@ -130,16 +203,19 @@ final class OpenApiDocs {
 
     /** Ответы, общие для всех операций, которые ходят в MQ (разделы queues и service). */
     private static final String[][] MQ_RESPONSES = {
-            {"403", "The MQ user is not authorized for this queue (MQRC_NOT_AUTHORIZED)"},
-            {"500", "Any other MQ reason code; `details` has its symbolic name"},
-            {"502", "Queue manager unavailable: connection, channel or queue manager problem"},
+            {"403", "The service's MQ user is not authorized for this queue (MQ_NOT_AUTHORIZED)"},
+            {"500", "Any other MQ reason code (MQ_ERROR); `details` has its symbolic name"},
+            {"502", "The queue manager cannot be reached or refused the connection (QMGR_UNAVAILABLE); `cause` "
+                    + "says what to check"},
     };
 
     private OpenApiDocs() {}
 
-    static String description(boolean tokenRequired) {
+    static String description(AppConfig cfg, boolean tokenRequired) {
         String base = "HTTP workbench for IBM MQ: manual queue work and WireMock-backed responders that stand in "
                 + "for MQ integrations.\n\n"
+                + "**This instance works with queue manager `" + cfg.qmgr() + "` at `" + cfg.host() + ":"
+                + cfg.port() + "`, channel `" + cfg.channel() + "`.**\n\n"
                 + "Message body = HTTP body; MQMD and RFH2 metadata = `X-MQ-*` headers.\n\n";
         if (tokenRequired) {
             return base + "**Authentication:** every call except the health checks and this documentation needs "
@@ -170,8 +246,15 @@ final class OpenApiDocs {
             spec.remove("security");
         }
         describeReferencedProperties(spec);
-        for (JsonNode schema : spec.path("components").path("schemas")) {
-            for (JsonNode property : schema.path("properties")) numericExample(property, property);
+        for (Iterator<Map.Entry<String, JsonNode>> it = spec.path("components").path("schemas").fields(); it.hasNext(); ) {
+            Map.Entry<String, JsonNode> schema = it.next();
+            for (Iterator<Map.Entry<String, JsonNode>> p = schema.getValue().path("properties").fields(); p.hasNext(); ) {
+                Map.Entry<String, JsonNode> property = p.next();
+                numericExample(property.getValue(), property.getValue());
+                if (!(property.getValue() instanceof ObjectNode node)) continue;
+                merge(node, PROPERTY_SCHEMAS.get(schema.getKey() + "." + property.getKey()));
+                if (MAY_BE_NULL.matcher(node.path("description").asText()).find()) nullable(node);
+            }
         }
 
         JsonNode paths = spec.path("paths");
@@ -184,10 +267,18 @@ final class OpenApiDocs {
                 parseJsonExamples(operation);
                 if (PUTS_MESSAGE.contains(id)) addRequestHeaders(operation, "requestReply".equals(id));
                 if (RETURNS_MESSAGE.contains(id)) addResponseHeaders(operation);
-                for (JsonNode param : operation.path("parameters")) numericExample(param, param.path("schema"));
+                for (JsonNode param : operation.path("parameters")) {
+                    numericExample(param, param.path("schema"));
+                    String name = param.path("name").asText();
+                    String constraints = PARAMETER_SCHEMAS.getOrDefault(id + "." + name, PARAMETER_SCHEMAS.get(name));
+                    if (!"header".equals(param.path("in").asText()) && param.get("schema") instanceof ObjectNode schema) {
+                        merge(schema, constraints);
+                    }
+                }
+                describeResponseHeaders(operation);
                 String tag = operation.at("/tags/0").asText();
                 if ((tag.equals("queues") || tag.equals("service")) && !WITHOUT_MQ.contains(path.getKey())) {
-                    addMqResponses(operation, path.getKey());
+                    addMqResponses(operation, path.getKey(), tag.equals("queues"));
                 }
                 // процессор аннотаций пишет каждой операции "security": [] — явное «без авторизации»,
                 // которое перекрыло бы глобальное требование, и Swagger UI не отправил бы токен
@@ -209,8 +300,7 @@ final class OpenApiDocs {
             p.put("name", h.name()).put("in", "header").put("required", false)
                     .put("description", rpc ? RPC_HEADER_DESCRIPTIONS.getOrDefault(h.name(), h.description())
                             : h.description());
-            p.putObject("schema").put("type", h.type());
-            if (h.example() != null && !(rpc && h.name().equals("X-MQ-Message-Type"))) p.put("example", h.example());
+            p.set("schema", parse(h.schema()));
         }
     }
 
@@ -220,7 +310,7 @@ final class OpenApiDocs {
         for (HeaderDoc h : RESPONSE_HEADERS) {
             ObjectNode header = headers.putObject(h.name());
             header.put("description", h.description());
-            header.putObject("schema").put("type", h.type());
+            header.set("schema", parse(h.schema()));
         }
         if ("requestReply".equals(operation.path("operationId").asText())) {
             ObjectNode request = headers.putObject("X-MQ-Request-Message-Id");
@@ -229,11 +319,76 @@ final class OpenApiDocs {
         }
     }
 
-    private static void addMqResponses(ObjectNode operation, String path) {
+    private static void addMqResponses(ObjectNode operation, String path, boolean queueOperation) {
         boolean hasInput = !operation.path("parameters").isEmpty() || operation.has("requestBody");
-        if (hasInput) addErrorResponse(operation, "400", "Invalid parameter, header or body");
-        if (path.contains("{queue}")) addErrorResponse(operation, "404", "No such queue (MQRC_UNKNOWN_OBJECT_NAME)");
-        for (String[] r : MQ_RESPONSES) addErrorResponse(operation, r[0], r[1]);
+        if (hasInput) addErrorResponse(operation, "400", "Invalid or unknown parameter, header or body field "
+                + "(`code` INVALID_PARAMETER or UNKNOWN_PARAMETER)");
+        if (path.contains("{queue}")) addErrorResponse(operation, "404", "No such queue (QUEUE_NOT_FOUND)");
+        for (String[] r : MQ_RESPONSES) {
+            // проверки здоровья не открывают очередей: «нет прав на очередь» к ним не относится
+            if (queueOperation || !r[0].equals("403")) addErrorResponse(operation, r[0], r[1]);
+        }
+    }
+
+    /**
+     * Заголовки, которые ставят обработчики: Location у 201, Deprecation и Link у устаревших операций.
+     * Процессор аннотаций заголовков ответа не знает.
+     */
+    private static void describeResponseHeaders(ObjectNode operation) {
+        boolean deprecated = operation.path("deprecated").asBoolean();
+        for (Iterator<Map.Entry<String, JsonNode>> it = operation.path("responses").fields(); it.hasNext(); ) {
+            Map.Entry<String, JsonNode> response = it.next();
+            if (!response.getKey().startsWith("2") || !(response.getValue() instanceof ObjectNode r)) continue;
+            ObjectNode headers = r.has("headers") ? (ObjectNode) r.get("headers") : r.putObject("headers");
+            if (response.getKey().equals("201")) {
+                header(headers, "Location", "Path of what was created");
+            }
+            if (deprecated) {
+                header(headers, "Deprecation", "Since when this operation is deprecated (RFC 9745), e.g. "
+                        + DEPRECATED_SINCE);
+                header(headers, "Link", "The operation to use instead: `<…>; rel=\"successor-version\"`");
+            }
+            if (headers.isEmpty()) r.remove("headers");
+        }
+    }
+
+    private static void header(ObjectNode headers, String name, String description) {
+        ObjectNode h = headers.putObject(name);
+        h.put("description", description);
+        h.putObject("schema").put("type", "string");
+    }
+
+    /** Ключи из JSON-строки поверх узла схемы. */
+    private static void merge(ObjectNode schema, String extra) {
+        if (extra != null) schema.setAll(parse(extra));
+    }
+
+    private static ObjectNode parse(String json) {
+        try {
+            return (ObjectNode) JSON.readTree(json);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Bad schema JSON in OpenApiDocs: " + json, e);
+        }
+    }
+
+    /** OpenAPI 3.1: null — отдельный тип; у ссылки — вариант anyOf. */
+    private static void nullable(ObjectNode property) {
+        if (property.get("type") instanceof JsonNode type && type.isTextual()) {
+            property.putArray("type").add(type.asText()).add("null");
+        } else if (property.get("allOf") instanceof ArrayNode refs && refs.size() == 1) {
+            property.remove("allOf");
+            property.putArray("anyOf").add(refs.get(0)).addObject().put("type", "null");
+        }
+    }
+
+    private static String range(int min, int max, int dflt) {
+        return "{\"type\":\"integer\",\"minimum\":" + min + ",\"maximum\":" + max + ",\"default\":" + dflt + "}";
+    }
+
+    private static String enumNames(Enum<?>[] values) {
+        StringBuilder b = new StringBuilder("[");
+        for (Enum<?> v : values) b.append(b.length() > 1 ? "," : "").append('"').append(v.name()).append('"');
+        return b.append(']').toString();
     }
 
     /** Ответ с ErrorResponse — если операция не описала этот код сама. */

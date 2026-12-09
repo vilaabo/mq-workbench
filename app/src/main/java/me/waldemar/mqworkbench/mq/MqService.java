@@ -50,9 +50,12 @@ public class MqService {
     /** reply == null означает таймаут ожидания ответа. */
     public record RpcResult(byte[] requestMessageId, byte[] correlationUsed, StoredMessage reply) {}
 
-    /** Обращение к брокеру: соединение из пула могло бы «ответить» и без него, а /health/ready должен знать правду. */
+    /**
+     * Обращение к брокеру: соединение из пула могло бы «ответить» и без него, а /health/ready должен знать
+     * правду. Подключается, даже если подключение только что не удалось, — и, удавшись, снимает быстрый отказ.
+     */
     public void ping() throws MQException, IOException {
-        mq.withQueueManager(qMgr -> qMgr.getCommandLevel());
+        mq.withQueueManager(true, qMgr -> qMgr.getCommandLevel());
     }
 
     /**

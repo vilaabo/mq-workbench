@@ -21,8 +21,46 @@ public record AppConfig(
         int apiPort,
         String respondersFile,
         /** Токен доступа к HTTP API (Authorization: Bearer ...); null — авторизация выключена. */
-        String apiToken
+        String apiToken,
+        /**
+         * Сколько секунд ждать TCP-подключения к менеджеру очередей. Без этого недоступный адрес (файрвол
+         * молча отбрасывает пакеты) держит вызов API больше двух минут — столько ждёт TCP самой ОС.
+         */
+        int connectTimeoutSeconds
 ) {
+
+    /** Справка для --help и для ошибки в настройках: все настройки, их переменные окружения и умолчания. */
+    public static String usage() {
+        return """
+                Usage: java -jar mq-workbench.jar --host=HOST --port=PORT --channel=CHANNEL --qmgr=QMGR [options]
+
+                Queue manager (required):
+                  --host             MQ_HOST              listener host
+                  --port             MQ_PORT              listener port, e.g. 1414
+                  --channel          MQ_CHANNEL           server-connection channel, e.g. DEV.APP.SVRCONN
+                  --qmgr             MQ_QMGR              queue manager name
+                Optional:
+                  --user             MQ_USER              MQ user; enables MQCSP authentication
+                  --password         MQ_PASSWORD          its password
+                  --connect-timeout  MQ_CONNECT_TIMEOUT   seconds to wait for the queue manager (default 10)
+                  --api-port         API_PORT             HTTP port (default 8080)
+                  --api-token        API_TOKEN            require "Authorization: Bearer <token>"; set it on shared hosts
+                  --responders       RESPONDERS_FILE      JSON file that keeps responders across restarts
+
+                Every option can also come from its environment variable or from a .env file in the working
+                directory; the command line wins over the environment, the environment over .env.
+                Swagger UI: http://localhost:<api-port>/swagger
+                """;
+    }
+
+    public static final int DEFAULT_CONNECT_TIMEOUT_SECONDS = 10;
+
+    /** Без таймаута подключения — значение по умолчанию (тесты и прежние вызовы). */
+    public AppConfig(String host, int port, String channel, String qmgr, String user, String password, int apiPort,
+                     String respondersFile, String apiToken) {
+        this(host, port, channel, qmgr, user, password, apiPort, respondersFile, apiToken,
+                DEFAULT_CONNECT_TIMEOUT_SECONDS);
+    }
 
     public static AppConfig load(String[] args) {
         return load(args, System.getenv(), Path.of(".env"));
@@ -32,7 +70,7 @@ public record AppConfig(
     static AppConfig load(String[] args, Map<String, String> environment, Path dotenv) {
         CliArgs cli = new CliArgs(args);
         cli.rejectUnknown(Set.of("host", "port", "channel", "qmgr", "user", "password", "api-port",
-                "responders", "api-token"));
+                "responders", "api-token", "connect-timeout"));
         Map<String, String> env = new HashMap<>(environment);
         loadDotEnv(env, dotenv);
 
@@ -45,6 +83,7 @@ public record AppConfig(
         String apiPortStr = pick(cli, "api-port", env, "API_PORT");
         String respondersFile = pick(cli, "responders", env, "RESPONDERS_FILE");
         String apiToken = pick(cli, "api-token", env, "API_TOKEN");
+        String connectTimeoutStr = pick(cli, "connect-timeout", env, "MQ_CONNECT_TIMEOUT");
 
         require(host, "--host / MQ_HOST");
         require(portStr, "--port / MQ_PORT");
@@ -60,7 +99,9 @@ public record AppConfig(
                 password,
                 apiPortStr == null ? 8080 : parseInt(apiPortStr, "--api-port / API_PORT"),
                 respondersFile,
-                apiToken == null ? null : apiToken.trim());
+                apiToken == null ? null : apiToken.trim(),
+                connectTimeoutStr == null ? DEFAULT_CONNECT_TIMEOUT_SECONDS
+                        : parseInt(connectTimeoutStr, "--connect-timeout / MQ_CONNECT_TIMEOUT", 1, 300));
     }
 
     /** Секреты не должны попадать в логи, даже если кто-то залогирует конфиг целиком. */
@@ -68,7 +109,8 @@ public record AppConfig(
     public String toString() {
         return "AppConfig[host=" + host + ", port=" + port + ", channel=" + channel + ", qmgr=" + qmgr
                 + ", user=" + user + ", password=" + mask(password) + ", apiPort=" + apiPort
-                + ", respondersFile=" + respondersFile + ", apiToken=" + mask(apiToken) + "]";
+                + ", respondersFile=" + respondersFile + ", apiToken=" + mask(apiToken)
+                + ", connectTimeoutSeconds=" + connectTimeoutSeconds + "]";
     }
 
     private static String mask(String secret) {
@@ -112,6 +154,14 @@ public record AppConfig(
         if (value == null) {
             throw new IllegalArgumentException("Missing required setting: " + name);
         }
+    }
+
+    private static int parseInt(String value, String name, int min, int max) {
+        int v = parseInt(value, name);
+        if (v < min || v > max) {
+            throw new IllegalArgumentException(name + " must be between " + min + " and " + max + ", got: " + v);
+        }
+        return v;
     }
 
     private static int parseInt(String value, String name) {

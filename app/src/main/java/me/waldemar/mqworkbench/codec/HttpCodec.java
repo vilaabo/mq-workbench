@@ -66,6 +66,56 @@ public final class HttpCodec {
 
     // ---------- запрос ----------
 
+    /** Заголовки, которые принимает отправка сообщения (кроме X-MQ-Usr-* / X-MQ-Prop-*). Документация — в OpenApiDocs. */
+    public static final List<String> REQUEST_HEADERS = List.of(
+            "X-MQ-Message-Type", "X-MQ-Format", "X-MQ-Character-Set", "X-MQ-Encoding", "X-MQ-Message-Id",
+            "X-MQ-Correlation-Id", "X-MQ-Reply-To-Queue", "X-MQ-Reply-To-Queue-Manager", "X-MQ-Priority",
+            "X-MQ-Persistence", "X-MQ-Expiry", PROPERTIES, ENCODED);
+
+    /**
+     * Заголовки, которые бывают только в ответе (чтение сообщения, /rpc, запрос к стабу). При отправке они
+     * молча игнорируются: копирование всех заголовков прочитанного сообщения должно по-прежнему работать.
+     */
+    public static final List<String> RESPONSE_ONLY_HEADERS = List.of(
+            "X-MQ-Mqmd-Format", "X-MQ-Put-DateTime", "X-MQ-User-Id", "X-MQ-Put-Appl-Name", "X-MQ-Body-Truncated",
+            PROPERTIES_OMITTED, "X-MQ-Request-Message-Id", "X-MQ-Operation", "X-MQ-Queue");
+
+    /**
+     * Неизвестный X-MQ-* заголовок — 400 с подсказкой: X-MQ-ReplyToQ или X-MQ-Priorty иначе молча
+     * пропускаются, и сообщение уходит без ReplyToQ или с приоритетом по умолчанию.
+     */
+    public static void rejectUnknownHeaders(Map<String, String> headers) {
+        for (String name : headers.keySet()) {
+            if (!startsWithIgnoreCase(name, "X-MQ-")) continue;
+            if (startsWithIgnoreCase(name, USR_PREFIX) || startsWithIgnoreCase(name, PROP_PREFIX)) continue;
+            if (containsIgnoreCase(REQUEST_HEADERS, name) || containsIgnoreCase(RESPONSE_ONLY_HEADERS, name)) continue;
+            String alias = MQMD_NAMES.get(name.substring("X-MQ-".length()).replaceAll("[-_]", "")
+                    .toLowerCase(Locale.ROOT));
+            String hint = alias != null ? " Did you mean " + alias + "?" : DidYouMean.hint(name, REQUEST_HEADERS);
+            throw new BadInput(BadInput.Kind.UNKNOWN_NAME, "Unknown header " + name + "." + hint
+                    + " Message properties go in X-MQ-Usr-<name>, X-MQ-Prop-<folder.name> or " + PROPERTIES
+                    + "; the MQMD headers are: " + String.join(", ", REQUEST_HEADERS));
+        }
+    }
+
+    /** Имена полей MQMD (как в RFHUtil и документации IBM) → наш заголовок: для подсказки в ошибке. */
+    private static final Map<String, String> MQMD_NAMES = Map.of(
+            "msgid", "X-MQ-Message-Id",
+            "correlid", "X-MQ-Correlation-Id",
+            "replytoq", "X-MQ-Reply-To-Queue",
+            "replytoqmgr", "X-MQ-Reply-To-Queue-Manager",
+            "msgtype", "X-MQ-Message-Type",
+            "codedcharsetid", "X-MQ-Character-Set",
+            "ccsid", "X-MQ-Character-Set",
+            "charset", "X-MQ-Character-Set");
+
+    private static boolean containsIgnoreCase(List<String> names, String name) {
+        for (String n : names) {
+            if (n.equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
     /**
      * Параметры отправки из заголовков запроса (карта — регистронезависимая, см. {@link #caseInsensitive}).
      * Значения, перечисленные в X-MQ-Encoded-Headers, URL-декодируются — так их отдаёт чтение.
@@ -119,11 +169,7 @@ public final class HttpCodec {
         if (priority != null && (priority < 0 || priority > 9)) {
             throw new BadInput("X-MQ-Priority must be between 0 and 9, got: " + priority);
         }
-        Integer persistence = headerInt(headers, "X-MQ-Persistence");
-        if (persistence != null && (persistence < 0 || persistence > 2)) {
-            throw new BadInput("X-MQ-Persistence must be 0 (not persistent), 1 (persistent) "
-                    + "or 2 (queue default), got: " + persistence);
-        }
+        Integer persistence = parsePersistence(headers.get("X-MQ-Persistence"));
 
         return new PutOptions(
                 parseMessageType(headers.get("X-MQ-Message-Type")),
@@ -136,8 +182,70 @@ public final class HttpCodec {
                 objectName(headers, encoded, "X-MQ-Reply-To-Queue-Manager"),
                 priority,
                 persistence,
-                headerInt(headers, "X-MQ-Expiry"),
+                parseExpiry(headers.get("X-MQ-Expiry")),
                 props);
+    }
+
+    private static final java.util.regex.Pattern EXPIRY = java.util.regex.Pattern.compile("(-?\\d+)\\s*(ms|s|m|h)?");
+
+    /** 0/1/2 или имя: NOT_PERSISTENT, PERSISTENT, AS_Q_DEF (с префиксом MQPER_ тоже). */
+    static Integer parsePersistence(String s) {
+        if (s == null || s.isBlank()) return null;
+        String v = s.trim().toUpperCase(Locale.ROOT);
+        if (v.startsWith("MQPER_")) v = v.substring("MQPER_".length());
+        Integer persistence = switch (v) {
+            case "0", "NOT_PERSISTENT", "NON_PERSISTENT" -> 0;
+            case "1", "PERSISTENT" -> 1;
+            case "2", "AS_Q_DEF", "PERSISTENCE_AS_Q_DEF" -> 2;
+            default -> null;
+        };
+        if (persistence == null) {
+            throw new BadInput("X-MQ-Persistence must be NOT_PERSISTENT (0), PERSISTENT (1) or AS_Q_DEF "
+                    + "(2, the queue default), got: " + s);
+        }
+        return persistence;
+    }
+
+    /**
+     * Срок жизни в десятых долях секунды, как MQMD Expiry, или с единицей: 500ms, 30s, 5m, 1h; -1 или
+     * unlimited — бессрочно.
+     */
+    static Integer parseExpiry(String s) {
+        if (s == null || s.isBlank()) return null;
+        String v = s.trim().toLowerCase(Locale.ROOT);
+        if (v.equals("unlimited")) return -1;
+        java.util.regex.Matcher m = EXPIRY.matcher(v);
+        if (!m.matches()) {
+            throw new BadInput("X-MQ-Expiry must be tenths of a second (300 = 30 s), a duration like 500ms, 30s, "
+                    + "5m or 1h, or -1 / unlimited, got: " + s);
+        }
+        long n;
+        try {
+            n = Long.parseLong(m.group(1));
+        } catch (NumberFormatException e) {
+            throw new BadInput("X-MQ-Expiry is too large: " + s);
+        }
+        String unit = m.group(2);
+        if (unit != null && n <= 0) {
+            throw new BadInput("X-MQ-Expiry with a unit must be positive, got: " + s + " (use -1 for unlimited)");
+        }
+        long tenths = unit == null ? n : switch (unit) {
+            case "ms" -> {
+                if (n % 100 != 0) {
+                    throw new BadInput("X-MQ-Expiry: MQ counts expiry in tenths of a second, so " + s
+                            + " cannot be set exactly; use a multiple of 100ms");
+                }
+                yield n / 100;
+            }
+            case "s" -> n * 10;
+            case "m" -> n * 600;
+            default -> n * 36_000;
+        };
+        if (tenths > Integer.MAX_VALUE || tenths < -1) {
+            throw new BadInput("X-MQ-Expiry must be -1 (unlimited) or 0.." + Integer.MAX_VALUE
+                    + " tenths of a second, got: " + s);
+        }
+        return (int) tenths;
     }
 
     /**
@@ -229,18 +337,41 @@ public final class HttpCodec {
 
     /** MsgId/CorrelId из пути или параметра: hex до 48 символов, дополняется нулями до 24 байт. */
     public static byte[] parseId(String s, String what) {
-        String trimmed = s == null ? "" : s.trim();
+        String trimmed = withoutIdPrefix(s == null ? "" : s.trim());
         if (trimmed.isEmpty()) throw new BadInput(what + " must not be empty");
         if (trimmed.length() > MAX_ID_HEX_CHARS) {
             throw new BadInput(what + ": at most " + MAX_ID_HEX_CHARS + " hex characters (24 bytes), got "
                     + trimmed.length());
         }
+        byte[] id;
         try {
-            return Messages.padId(Messages.fromHex(trimmed));
+            id = Messages.padId(Messages.fromHex(trimmed));
         } catch (IllegalArgumentException e) {
             throw new BadInput(what + " must be a hex string of up to " + MAX_ID_HEX_CHARS
                     + " characters, got: " + s);
         }
+        requireNonZeroId(id, what);
+        return id;
+    }
+
+    /** JMS пишет идентификаторы как ID:414d51…: префикс принимается, чтобы id можно было скопировать из лога. */
+    static String withoutIdPrefix(String id) {
+        return id.regionMatches(true, 0, "ID:", 0, 3) ? id.substring(3) : id;
+    }
+
+    /**
+     * Нулевой MsgId/CorrelId (MQMI_NONE/MQCI_NONE) MQ при поиске считает «любой»: DELETE .../messages/00
+     * забрал бы первое попавшееся сообщение, а фильтр по нему ничего бы не фильтровал.
+     */
+    public static void requireNonZeroId(byte[] id, String what) {
+        for (byte b : id) {
+            if (b != 0) return;
+        }
+        String hint = what.toLowerCase(Locale.ROOT).contains("correlation")
+                ? ". A message without a CorrelId cannot be selected by CorrelId"
+                : "";
+        throw new BadInput(what + " is all zeros: MQ treats an all-zero id as \"match any message\", so it "
+                + "cannot select one" + hint);
     }
 
     // ---------- ответ ----------
@@ -328,7 +459,7 @@ public final class HttpCodec {
      */
     public static HttpBody httpBody(StoredMessage m, boolean raw) {
         if (!raw) {
-            String text = Messages.tryDecodeText(m.body(), m.bodyCharacterSet(), m.bodyEncoding());
+            String text = Messages.decodeTextExactly(m.body(), m.bodyCharacterSet(), m.bodyEncoding());
             if (text != null) {
                 return new HttpBody(sniffContentType(text) + "; charset=utf-8", text.getBytes(StandardCharsets.UTF_8));
             }
@@ -412,7 +543,7 @@ public final class HttpCodec {
     private static byte[] headerHex(Map<String, String> headers, String name) {
         String s = headers.get(name);
         if (s == null || s.isBlank()) return null;
-        String trimmed = s.trim();
+        String trimmed = withoutIdPrefix(s.trim());
         if (trimmed.length() > MAX_ID_HEX_CHARS) {
             // молча обрезать нельзя: клиент получил бы 201 с идентификатором, о котором не просил
             throw new BadInput(name + ": at most " + MAX_ID_HEX_CHARS + " hex characters (24 bytes), got "

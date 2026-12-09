@@ -43,8 +43,12 @@ class ResponderManagerTest {
     }
 
     private ResponderManager manager(Path file, ResponderManager.QueueProbe probe) {
+        return manager(file, probe, url -> null);
+    }
+
+    private ResponderManager manager(Path file, ResponderManager.QueueProbe probe, ResponderManager.StubProbe stub) {
         ResponderManager m = new ResponderManager(new MqConnectionFactory(MQ),
-                file == null ? null : new ResponderStore(file), probe);
+                file == null ? null : new ResponderStore(file), probe, stub);
         managers.add(m);
         return m;
     }
@@ -130,7 +134,77 @@ class ResponderManagerTest {
         ResponderManager m = manager(null, queue -> {
             throw new MQException(MQConstants.MQCC_FAILED, MQConstants.MQRC_HOST_NOT_AVAILABLE, this);
         });
-        assertEquals("orders", m.create(config("orders", "Q")).name());
+        ResponderStatus created = m.create(config("orders", "Q"));
+        assertEquals("orders", created.name());
+        assertEquals(1, created.warnings().size(), "but the answer says the queue was not checked");
+        assertTrue(created.warnings().get(0).contains("could not be checked now"), created.warnings().toString());
+        assertTrue(m.status("orders").warnings().isEmpty(), "GET carries no warnings");
+    }
+
+    @Test
+    void credentialsRejectedAtConnectAreAWarningNotAQueuePermissionError() {
+        // 2035 при подключении — учётные данные самого сервиса: очередь тут ни при чём, 403 был бы ложью
+        MqConnectionFactory.ConnectFailed rejected = new MqConnectionFactory.ConnectFailed(
+                new MQException(MQConstants.MQCC_FAILED, MQConstants.MQRC_NOT_AUTHORIZED, this),
+                "Cannot connect to queue manager QM1: the queue manager rejected the credentials of this service.");
+        ResponderManager m = manager(null, queue -> {
+            throw rejected;
+        });
+        ResponderStatus created = m.create(config("orders", "Q"));
+        assertTrue(created.warnings().get(0).contains("rejected the credentials of this service"),
+                created.warnings().toString());
+    }
+
+    @Test
+    void warningsNameASharedQueueAndAnUnreachableStub() {
+        ResponderManager m = manager(null, queue -> {}, url -> url.contains("down") ? "WireMock at " + url + " did "
+                + "not answer" : null);
+        assertTrue(m.create(config("orders", "ORDERS.REQ")).warnings().isEmpty());
+
+        ResponderManager.Upsert second = m.put("orders-copy", config(null, "ORDERS.REQ"));
+        assertEquals(List.of("Responder 'orders' also listens on ORDERS.REQ: the two share its messages, each "
+                + "gets only some of them."), second.status().warnings());
+
+        ResponderConfig down = new ResponderConfig(null, "OTHER.REQ", "R", "http://down:8080", null, null, null,
+                null, null);
+        List<String> warnings = m.put("payments", down).status().warnings();
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.get(0).startsWith("WireMock at http://down:8080"), warnings.toString());
+        assertEquals(warnings, m.put("payments", down).status().warnings(), "an unchanged PUT warns too");
+    }
+
+    @Test
+    void unreachableWiremockIsReportedWithinTwoSeconds() {
+        long start = System.nanoTime();
+        String problem = ResponderManager.checkWiremock("http://127.0.0.1:1");
+        assertTrue(problem != null && problem.contains("connection refused"), problem);
+        assertTrue(System.nanoTime() - start < 3_000_000_000L);
+    }
+
+    @Test
+    void createOnlyRefusesATakenNameAndChangesNothing() {
+        ResponderManager m = manager(null);
+        m.createOnly("orders", config(null, "ORDERS.REQ"));
+        ResponderManager.Conflict e = assertThrows(ResponderManager.Conflict.class,
+                () -> m.createOnly("orders", config(null, "OTHER.REQ")));
+        assertFalse(e.stopping);
+        assertEquals("ORDERS.REQ", m.status("orders").requestQueue());
+        assertThrows(IllegalArgumentException.class, () -> m.createOnly("x", config("y", "Q")),
+                "the name in the body must match the URL");
+    }
+
+    @Test
+    void descriptionAndOwnerAreKeptAndSaved() throws Exception {
+        Path file = dir.resolve("responders.json");
+        ResponderManager m = manager(file);
+        ResponderConfig cfg = new ResponderConfig(null, "Q", "R", "http://wiremock:8080", null, null, null, null,
+                null, "  Order service stub  ", "team-checkout");
+        ResponderStatus s = m.put("orders", cfg).status();
+        assertEquals("Order service stub", s.description());
+        assertEquals("team-checkout", s.owner());
+        assertEquals("team-checkout", read(file).get(0).get("owner").asText());
+        assertThrows(IllegalArgumentException.class, () -> m.put("long", new ResponderConfig(null, "Q", "R",
+                "http://wiremock:8080", null, null, null, null, null, "x".repeat(501), null)));
     }
 
     @Test
@@ -190,6 +264,19 @@ class ResponderManagerTest {
         ResponderManager m = manager(null);
         assertThrows(IllegalArgumentException.class, () -> m.create(config("orders stub", "Q")));
         assertThrows(IllegalArgumentException.class, () -> m.create(config("a/b", "Q")));
+    }
+
+    @Test
+    void brokenPathTemplateIsRejectedUpFront() {
+        // раньше такой шаблон принимался (201), а каждое сообщение потом выбрасывалось без ответа
+        ResponderManager m = manager(null);
+        for (String template : List.of("/mq/{Operation}", "/mq/{op}", "/mq/a b", "/mq/100%")) {
+            ResponderConfig cfg = new ResponderConfig("t", "Q", "REPLY.Q", "http://wiremock:8080", template,
+                    null, null, null, null);
+            assertThrows(IllegalArgumentException.class, () -> m.create(cfg), template);
+        }
+        m.create(new ResponderConfig("ok", "Q", "REPLY.Q", "http://wiremock:8080", "/stubs/{queue}/{operation}",
+                null, null, null, null));
     }
 
     private List<Path> backups() throws IOException {

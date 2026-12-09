@@ -52,6 +52,7 @@ stub_ok = {
         "headers": {
             "Content-Type": "application/json",
             "X-MQ-Properties": '{"operation": "CreateOrderResponse"}',
+            "X-MQ-Usr-orderStatus": "ACCEPTED",  # имя с заглавной буквой: регистр должен дойти до MQ
             "X-MQ-Priority": "7"
         },
     },
@@ -105,6 +106,8 @@ check("rpc через респондер: props из заголовка стаб
       props is not None and json.loads(props).get("operation") == "CreateOrderResponse", props)
 check("rpc через респондер: стаб задаёт MQMD как в POST", hget(hd, "X-MQ-Priority") == "7",
       hget(hd, "X-MQ-Priority"))
+check("rpc через респондер: X-MQ-Usr-orderStatus от стаба -> свойство orderStatus (регистр сохранён)",
+      props is not None and json.loads(props).get("orderStatus") == "ACCEPTED", props)
 
 # 3b. Стаб получил сообщение в том же виде, что отдаёт GET: заголовки X-MQ-* по журналу самого WireMock
 st, _, bd = call(WM, "GET", "/__admin/requests")

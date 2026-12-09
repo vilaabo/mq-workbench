@@ -36,11 +36,11 @@ class QueueRoutes {
 
     private static final Logger log = LoggerFactory.getLogger(QueueRoutes.class);
 
-    private static final int DEFAULT_BROWSE_LIMIT = 200;
-    private static final int MAX_BROWSE_LIMIT = 1_000;
+    static final int DEFAULT_BROWSE_LIMIT = 200;
+    static final int MAX_BROWSE_LIMIT = 1_000;
     private static final int PREVIEW_CHARS = 2_000;
-    private static final int DEFAULT_RPC_TIMEOUT_SECONDS = 30;
-    private static final int MAX_WAIT_SECONDS = 300;
+    static final int DEFAULT_RPC_TIMEOUT_SECONDS = 30;
+    static final int MAX_WAIT_SECONDS = 300;
     /** Значение {messageId}, означающее «первое сообщение очереди». */
     static final String NEXT = "next";
 
@@ -68,8 +68,8 @@ class QueueRoutes {
             tags = "queues",
             queryParams = {
                     @OpenApiParam(name = "name",
-                            description = "Queue name, or a generic name with a trailing `*` (default `*`)",
-                            example = "DEV.*"),
+                            description = "Queue name, or a generic name with a trailing `*`, e.g. `DEV.*` "
+                                    + "(default `*`)"),
                     @OpenApiParam(name = "includeSystem", type = Boolean.class,
                             description = "Include SYSTEM.* queues (default false)")
             },
@@ -84,6 +84,7 @@ class QueueRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void listQueues(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx, "name", "includeSystem");
         String name = ctx.queryParam("name");
         String pattern = name == null || name.isBlank() ? "*" : name.trim();
         // имя MQ: до 48 символов из A-Z a-z 0-9 . _ / %, звёздочка — только в конце (generic-имя)
@@ -111,6 +112,7 @@ class QueueRoutes {
                     example = "DEV.QUEUE.1"),
             responses = @OpenApiResponse(status = "200", content = @OpenApiContent(from = QueueDirectory.Queue.class)))
     void queueInfo(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx);
         ctx.json(directory.describe(ctx.pathParam("queue")));
     }
 
@@ -132,7 +134,7 @@ class QueueRoutes {
                     example = "DEV.QUEUE.1"),
             queryParams = {
                     @OpenApiParam(name = "limit", type = Integer.class,
-                            description = "Maximum messages in the response, 1..1000 (default 200)", example = "200"),
+                            description = "Maximum messages in the response, 1..1000 (default 200)"),
                     @OpenApiParam(name = "after",
                             description = "`nextAfter` of the previous page. 404 if that message is gone meanwhile"),
                     @OpenApiParam(name = "correlationId",
@@ -144,6 +146,7 @@ class QueueRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void browse(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx, "limit", "after", "correlationId");
         String queue = ctx.pathParam("queue");
         int limit = Params.intQuery(ctx, "limit", DEFAULT_BROWSE_LIMIT, 1, MAX_BROWSE_LIMIT);
         byte[] after = Params.idQuery(ctx, "after");
@@ -171,8 +174,7 @@ class QueueRoutes {
                     + "GET returns, so copying the headers of a read message reproduces it. For properties prefer "
                     + "`X-MQ-Properties`: header *names* are case-insensitive, MQ property names are not.",
             tags = "queues",
-            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
-                    example = "DEV.QUEUE.1"),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true),
             requestBody = @OpenApiRequestBody(description = "Message body, taken as-is",
                     content = {
                             @OpenApiContent(mimeType = "application/json", type = "object",
@@ -195,6 +197,7 @@ class QueueRoutes {
                             + "queue manager", content = @OpenApiContent(from = ErrorResponse.class))
             })
     void put(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx);
         String queue = ctx.pathParam("queue");
         PutOptions opts = putOptions(ctx);
         byte[] body = HttpCodec.requestBody(ctx.bodyAsBytes(), ctx.contentType(), opts);
@@ -214,10 +217,11 @@ class QueueRoutes {
             description = "Takes every message off the queue without transferring the bodies, so tens of "
                     + "thousands of messages go in seconds. Bounded by the depth at the start: messages put during "
                     + "the purge are counted in `remaining`. Through an alias the depth is unknown: the purge stops "
-                    + "when the queue is empty or after 100 000 messages, and `remaining` is null.",
+                    + "when the queue is empty or after 100 000 messages, and `remaining` is null. Takes no query "
+                    + "parameters: any is rejected with 400 and nothing is deleted, so a request meant for "
+                    + "`DELETE .../messages/next?correlationId=...` cannot empty the queue.",
             tags = "queues",
-            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true,
-                    example = "DEV.QUEUE.1"),
+            pathParams = @OpenApiParam(name = "queue", description = "Queue name", required = true),
             responses = {
                     @OpenApiResponse(status = "200", content = @OpenApiContent(from = PurgeResponse.class)),
                     @OpenApiResponse(status = "409", description = "Queue held exclusively, or get inhibited",
@@ -225,6 +229,14 @@ class QueueRoutes {
             })
     void purge(Context ctx) throws MQException, IOException {
         String queue = ctx.pathParam("queue");
+        // у очистки нет параметров. ?correlationId=... здесь почти наверняка значит, что забыли /next
+        // в пути, и молча очистить всю очередь вместо одного сообщения нельзя
+        if (!ctx.queryParamMap().isEmpty()) {
+            throw new BadInput(BadInput.Kind.UNKNOWN_NAME, "Unknown query parameter '"
+                    + ctx.queryParamMap().keySet().iterator().next() + "': purge takes no query parameters. "
+                    + "Nothing was deleted. To consume one message use DELETE /queues/" + queue
+                    + "/messages/next (or /{messageId})");
+        }
         MqService.PurgeResult r = mq.purge(queue);
         ctx.json(new PurgeResponse(queue, r.purged(), r.remaining()));
         log.info("PURGE {}: purged={} remaining={}", queue, r.purged(), r.remaining());
@@ -250,7 +262,7 @@ class QueueRoutes {
             },
             queryParams = {
                     @OpenApiParam(name = "correlationId", description = "Only a message with this CorrelId (hex)"),
-                    @OpenApiParam(name = "waitSeconds", type = Integer.class, example = "0",
+                    @OpenApiParam(name = "waitSeconds", type = Integer.class,
                             description = "Wait up to this long for a matching message, 0..300 (default 0)"),
                     @OpenApiParam(name = "raw", type = Boolean.class,
                             description = "true — the stored bytes as application/octet-stream, no transcoding")
@@ -283,13 +295,13 @@ class QueueRoutes {
                     + "?correlationId=<request MsgId>&waitSeconds=30`.",
             tags = "queues",
             pathParams = {
-                    @OpenApiParam(name = "queue", description = "Queue name", required = true, example = "DEV.QUEUE.1"),
-                    @OpenApiParam(name = "messageId", required = true, example = NEXT,
+                    @OpenApiParam(name = "queue", description = "Queue name", required = true),
+                    @OpenApiParam(name = "messageId", required = true,
                             description = "MsgId in hex (up to 48 characters), or `next` for the first message")
             },
             queryParams = {
                     @OpenApiParam(name = "correlationId", description = "Only a message with this CorrelId (hex)"),
-                    @OpenApiParam(name = "waitSeconds", type = Integer.class, example = "0",
+                    @OpenApiParam(name = "waitSeconds", type = Integer.class,
                             description = "Wait up to this long for a matching message, 0..300 (default 0)"),
                     @OpenApiParam(name = "raw", type = Boolean.class,
                             description = "true — the stored bytes as application/octet-stream, no transcoding")
@@ -314,6 +326,7 @@ class QueueRoutes {
     }
 
     private void readOne(Context ctx, boolean destructive) throws MQException, IOException {
+        Params.allowOnly(ctx, "correlationId", "waitSeconds", "raw");
         String queue = ctx.pathParam("queue");
         String id = ctx.pathParam("messageId");
         byte[] messageId = NEXT.equalsIgnoreCase(id) ? null : HttpCodec.parseId(id, "messageId");
@@ -326,7 +339,8 @@ class QueueRoutes {
         } catch (MQException e) {
             if (e.reasonCode != MQConstants.MQRC_NO_MSG_AVAILABLE) throw e;
             ctx.status(HttpStatus.NOT_FOUND);
-            ctx.json(new ErrorResponse("Not found", "MQRC_NO_MSG_AVAILABLE", e.completionCode, e.reasonCode,
+            ctx.json(new ErrorResponse("Not found", ErrorCode.NO_MESSAGE, "MQRC_NO_MSG_AVAILABLE",
+                    e.completionCode, e.reasonCode,
                     "No message" + (messageId == null ? "" : " with MsgId=" + Messages.hex(messageId))
                             + (correlationId == null ? "" : " with CorrelId=" + Messages.hex(correlationId))
                             + " on " + queue + (wait > 0 ? " within " + wait + " s" : "")));
@@ -355,13 +369,13 @@ class QueueRoutes {
                     + "CorrelId are in the response headers.",
             tags = "queues",
             queryParams = {
-                    @OpenApiParam(name = "requestQueue", required = true, example = "APP.REQUEST.Q",
-                            description = "Queue to put the request on"),
-                    @OpenApiParam(name = "replyQueue", required = true, example = "APP.REPLY.Q",
-                            description = "Queue to wait for the reply on"),
-                    @OpenApiParam(name = "timeoutSeconds", type = Integer.class, example = "30",
+                    @OpenApiParam(name = "requestQueue", required = true,
+                            description = "Queue to put the request on, e.g. APP.REQUEST.Q"),
+                    @OpenApiParam(name = "replyQueue", required = true,
+                            description = "Queue to wait for the reply on, e.g. APP.REPLY.Q"),
+                    @OpenApiParam(name = "timeoutSeconds", type = Integer.class,
                             description = "Reply timeout, 1..300 (default 30)"),
-                    @OpenApiParam(name = "correlation", example = "msgId", description = "msgId (default) or corrId"),
+                    @OpenApiParam(name = "correlation", description = "msgId (default) or corrId"),
                     @OpenApiParam(name = "raw", type = Boolean.class,
                             description = "true — the reply's stored bytes as application/octet-stream")
             },
@@ -403,6 +417,7 @@ class QueueRoutes {
                             content = @OpenApiContent(from = ErrorResponse.class))
             })
     void rpc(Context ctx) throws MQException, IOException {
+        Params.allowOnly(ctx, "requestQueue", "replyQueue", "timeoutSeconds", "correlation", "raw");
         String requestQueue = Params.requireQuery(ctx, "requestQueue");
         String replyQueue = Params.requireQuery(ctx, "replyQueue");
         int timeout = Params.intQuery(ctx, "timeoutSeconds", DEFAULT_RPC_TIMEOUT_SECONDS, 1, MAX_WAIT_SECONDS);
@@ -417,6 +432,10 @@ class QueueRoutes {
         if (byCorrelId && opts.correlationId() == null) {
             throw new BadInput("correlation=corrId requires the X-MQ-Correlation-Id header");
         }
+        if (byCorrelId) {
+            // ответ ищется по этому CorrelId; нулевой совпал бы с любым — забрали бы чужой ответ
+            HttpCodec.requireNonZeroId(Messages.padId(opts.correlationId()), "X-MQ-Correlation-Id");
+        }
         MQMessage request = Messages.build(HttpCodec.requestBody(ctx.bodyAsBytes(), ctx.contentType(), opts), opts);
         if (opts.replyToQueue() == null) request.replyToQueueName = replyQueue;
         if (opts.messageType() == null) request.messageType = MQConstants.MQMT_REQUEST;
@@ -426,7 +445,7 @@ class QueueRoutes {
         if (r.reply() == null) {
             ctx.header("X-MQ-Correlation-Id", Messages.hex(r.correlationUsed()));
             ctx.status(HttpStatus.GATEWAY_TIMEOUT);
-            ctx.json(ErrorResponse.of("RPC timeout", "No reply with CorrelId=" + Messages.hex(r.correlationUsed())
+            ctx.json(ErrorResponse.of("RPC timeout", ErrorCode.RPC_TIMEOUT, "No reply with CorrelId=" + Messages.hex(r.correlationUsed())
                     + " arrived on " + replyQueue + " within " + timeout + " s; the request is on " + requestQueue
                     + " with MsgId=" + Messages.hex(r.requestMessageId())));
             log.info("RPC {} -> {}: timed out after {} s", requestQueue, replyQueue, timeout);
@@ -439,13 +458,22 @@ class QueueRoutes {
     // ---------- общее ----------
 
     private static PutOptions putOptions(Context ctx) {
-        return HttpCodec.parsePutOptions(HttpCodec.caseInsensitive(ctx.headerMap()));
+        Map<String, String> headers = HttpCodec.caseInsensitive(ctx.headerMap());
+        // только для API: ответы стабов респондеров читаются тем же parsePutOptions, но мягко —
+        // существующие маппинги WireMock не должны сломаться из-за лишнего заголовка
+        HttpCodec.rejectUnknownHeaders(headers);
+        return HttpCodec.parsePutOptions(headers);
     }
 
     /** Одно сообщение: тело — телом HTTP-ответа, MQMD и свойства — заголовками X-MQ-*. */
     private static void respondMessage(Context ctx, StoredMessage m, boolean raw) {
         HttpCodec.messageHeaders(m).forEach(ctx::header);
         HttpCodec.HttpBody body = HttpCodec.httpBody(m, raw);
+        // тело — чужие данные из очереди, а отдаётся с origin сервиса: XHTML/SVG со <script>, открытый в
+        // браузере, выполнился бы здесь и прошёл бы проверку Origin (создать респондер, читать очереди).
+        // sandbox — документ без скриптов и с уникальным origin; nosniff — браузер не угадывает тип сам
+        ctx.header("Content-Security-Policy", "sandbox");
+        ctx.header("X-Content-Type-Options", "nosniff");
         ctx.contentType(body.contentType());
         ctx.result(body.bytes());
     }
@@ -515,6 +543,7 @@ class QueueRoutes {
             int persistence,
             @OpenApiDescription("Tenths of a second; -1 = unlimited")
             int expiry,
+            @OpenApiDescription("When the message was put; null when MQ did not set it")
             String putDateTime,
             String replyToQueue,
             String replyToQueueManager,

@@ -12,6 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 
 /**
  * Точка входа: конфигурация → компоненты → HTTP. Сам ничего не делает, только собирает:
@@ -31,25 +32,29 @@ public final class MqWorkbench {
     private MqWorkbench() {}
 
     public static void main(String[] args) {
+        if (Arrays.asList(args).contains("--help") || Arrays.asList(args).contains("-h")) {
+            System.out.print(AppConfig.usage());
+            System.exit(0);
+            return;
+        }
         AppConfig cfg;
         try {
             cfg = AppConfig.load(args);
         } catch (IllegalArgumentException e) {
             System.err.println(e.getMessage());
-            System.err.println("Usage: --host=... --port=... --channel=... --qmgr=... "
-                    + "[--user=... --password=... --api-port=8080 --api-token=... --responders=file.json]");
-            System.err.println("The same settings are read from MQ_HOST/MQ_PORT/MQ_CHANNEL/MQ_QMGR/MQ_USER/"
-                    + "MQ_PASSWORD/API_PORT/API_TOKEN/RESPONDERS_FILE and from a .env file in the working directory.");
+            System.err.println();
+            System.err.print(AppConfig.usage());
             System.exit(2);
             return;
         }
 
         MqConnectionFactory connections = new MqConnectionFactory(cfg);
+        MqService mq = new MqService(connections);
         ResponderStore store = cfg.respondersFile() == null || cfg.respondersFile().isBlank()
                 ? null
                 : new ResponderStore(Path.of(cfg.respondersFile()));
         ResponderManager responders = new ResponderManager(connections, store);
-        HttpApp http = new HttpApp(cfg, new MqService(connections), new QueueDirectory(connections), responders);
+        HttpApp http = new HttpApp(cfg, mq, new QueueDirectory(connections), responders);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             // незакоммиченные сообщения откатываются и остаются в очереди; файл респондеров не трогается
@@ -57,8 +62,10 @@ public final class MqWorkbench {
             connections.close();
         }, "responders-shutdown"));
 
-        http.javalin().start(cfg.apiPort());
+        // сначала файл респондеров, потом HTTP: PUT, успевший раньше загрузки, записал бы в файл только
+        // себя и стёр бы остальные. startFromStore не ждёт MQ — только запускает потоки
         responders.startFromStore();
+        http.javalin().start(cfg.apiPort());
 
         log.info("mq-workbench {} — {} at {}:{} (channel {}), API port {}",
                 BuildInfo.VERSION, cfg.qmgr(), cfg.host(), cfg.port(), cfg.channel(), cfg.apiPort());
@@ -74,5 +81,26 @@ public final class MqWorkbench {
             log.warn("  NO API TOKEN — anyone who can reach this port can read, put and purge queues. "
                     + "Set API_TOKEN on any shared host.");
         }
+        checkQueueManager(mq, cfg);
+    }
+
+    /**
+     * Одна пробная попытка подключения в фоне, чтобы о неверных настройках MQ сказал лог при старте, а не
+     * первый вызов API. Сервис стартует в любом случае: менеджер очередей может подняться позже.
+     */
+    private static void checkQueueManager(MqService mq, AppConfig cfg) {
+        Thread t = new Thread(() -> {
+            try {
+                mq.ping();
+                log.info("  connected to {} at {}:{}", cfg.qmgr(), cfg.host(), cfg.port());
+            } catch (MqConnectionFactory.ConnectFailed e) {
+                // подробности уже записал MqConnectionFactory
+                log.warn("  the queue manager is not reachable yet; API calls answer 502 until it is");
+            } catch (Exception e) {
+                log.warn("  the queue manager answered with an error: {}", e.toString());
+            }
+        }, "mq-startup-check");
+        t.setDaemon(true);
+        t.start();
     }
 }

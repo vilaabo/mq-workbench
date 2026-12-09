@@ -49,8 +49,28 @@ public record ResponderConfig(
         Integer wiremockTimeoutSeconds,
 
         @OpenApiDescription("Prefer the request's MQMD ReplyToQ over replyQueue. Default true")
-        Boolean useRequestReplyToQueue
+        Boolean useRequestReplyToQueue,
+
+        @OpenApiDescription("Optional note for people: what this responder stands in for. Up to "
+                + "500 characters")
+        @OpenApiExample("Order service stub for the checkout tests")
+        String description,
+
+        @OpenApiDescription("Optional: who set it up and whom to ask before changing it. Up to 100 characters")
+        @OpenApiExample("team-checkout")
+        String owner
 ) {
+
+    static final int MAX_DESCRIPTION = 500;
+    static final int MAX_OWNER = 100;
+
+    /** Без description и owner — как до их появления. */
+    public ResponderConfig(String name, String requestQueue, String replyQueue, String wiremockUrl,
+                           String pathTemplate, String operationProperty, String correlation,
+                           Integer wiremockTimeoutSeconds, Boolean useRequestReplyToQueue) {
+        this(name, requestQueue, replyQueue, wiremockUrl, pathTemplate, operationProperty, correlation,
+                wiremockTimeoutSeconds, useRequestReplyToQueue, null, null);
+    }
 
     public static final String CORRELATION_AUTO = "auto";
     public static final String CORRELATION_MSG_ID = "msgId";
@@ -60,7 +80,7 @@ public record ResponderConfig(
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public ResponderConfig withName(String newName) {
         return new ResponderConfig(newName, requestQueue, replyQueue, wiremockUrl, pathTemplate, operationProperty,
-                correlation, wiremockTimeoutSeconds, useRequestReplyToQueue);
+                correlation, wiremockTimeoutSeconds, useRequestReplyToQueue, description, owner);
     }
 
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
@@ -74,9 +94,15 @@ public record ResponderConfig(
                 wiremockUrl == null ? null : wiremockUrl.trim().replaceAll("/+$", ""),
                 path,
                 operationProperty == null || operationProperty.isBlank() ? "operation" : operationProperty,
-                correlation == null || correlation.isBlank() ? CORRELATION_AUTO : correlation,
+                canonicalCorrelation(correlation),
                 wiremockTimeoutSeconds == null ? 10 : wiremockTimeoutSeconds,
-                useRequestReplyToQueue == null || useRequestReplyToQueue);
+                useRequestReplyToQueue == null || useRequestReplyToQueue,
+                blankToNull(description),
+                blankToNull(owner));
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s.trim();
     }
 
     /** Бросает IllegalArgumentException с понятным текстом, если конфигурация неполна. */
@@ -102,6 +128,7 @@ public record ResponderConfig(
             if (e.getMessage() != null && e.getMessage().startsWith("wiremockUrl")) throw e;
             throw new IllegalArgumentException("wiremockUrl is not a valid URL: " + wiremockUrl);
         }
+        validatePathTemplate();
         if (!CORRELATION_AUTO.equalsIgnoreCase(correlation)
                 && !CORRELATION_MSG_ID.equalsIgnoreCase(correlation)
                 && !CORRELATION_CORR_ID.equalsIgnoreCase(correlation)) {
@@ -111,10 +138,49 @@ public record ResponderConfig(
             throw new IllegalArgumentException("wiremockTimeoutSeconds must be between 1 and 120, got: "
                     + wiremockTimeoutSeconds);
         }
+        if (description != null && description.length() > MAX_DESCRIPTION) {
+            throw new IllegalArgumentException("description: at most " + MAX_DESCRIPTION + " characters, got "
+                    + description.length());
+        }
+        if (owner != null && owner.length() > MAX_OWNER) {
+            throw new IllegalArgumentException("owner: at most " + MAX_OWNER + " characters, got " + owner.length());
+        }
         if ((replyQueue == null || replyQueue.isBlank()) && Boolean.FALSE.equals(useRequestReplyToQueue)) {
             throw new IllegalArgumentException("Set replyQueue, or leave useRequestReplyToQueue at true so the "
                     + "reply queue can be taken from the request's MQMD ReplyToQ");
         }
+    }
+
+    /**
+     * Шаблон проверяется сразу: иначе ошибка всплыла бы только на первом сообщении, и каждое сообщение
+     * после трёх «временных» сбоев выбрасывалось бы из очереди без ответа, а стаб так и не вызывался бы.
+     */
+    @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
+    private void validatePathTemplate() {
+        if (pathTemplate == null) return; // normalized() подставляет дефолт
+        String sample = pathTemplate.replace("{operation}", "x").replace("{queue}", "x");
+        if (sample.contains("{") || sample.contains("}")) {
+            throw new IllegalArgumentException("pathTemplate supports only the {operation} and {queue} "
+                    + "placeholders (case-sensitive), got: " + pathTemplate);
+        }
+        try {
+            java.net.URI.create(wiremockUrl + sample);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("pathTemplate does not make a valid URL path "
+                    + "(spaces and '%' must be percent-encoded), got: " + pathTemplate);
+        }
+    }
+
+    /**
+     * MSGID → msgId: регистр не важен, но хранится одна форма — иначе повторный PUT с тем же значением
+     * в другом регистре считался бы новой конфигурацией и перезапускал бы респондер (журнал стёрся бы).
+     */
+    private static String canonicalCorrelation(String c) {
+        if (c == null || c.isBlank()) return CORRELATION_AUTO;
+        for (String known : new String[]{CORRELATION_AUTO, CORRELATION_MSG_ID, CORRELATION_CORR_ID}) {
+            if (known.equalsIgnoreCase(c.trim())) return known;
+        }
+        return c; // validate() объяснит, что допустимо
     }
 
     private static void require(String v, String field) {

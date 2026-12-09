@@ -10,7 +10,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -67,8 +70,10 @@ public final class Messages {
             bodyFormat = fmt.trim();
             bodyCcsid = ccsid;
             bodyEncoding = encoding;
-        } catch (MQDataException | IOException e) {
-            // заголовок не разобрался (например, обрезан при browse) — отдаём сообщение как есть
+        } catch (MQDataException | IOException | RuntimeException e) {
+            // заголовок не разобрался (обрезан при browse, битая длина в RFH2 — парсер IBM бросает и
+            // RuntimeException) — отдаём сообщение как есть: одно кривое сообщение не должно ронять
+            // browse всей очереди, терять забранное или вешать респондера
             log.warn("Не удалось разобрать заголовки (msgId={}): {}", hex(msg.messageId), e.toString());
             msg.seek(0);
             bodyFormat = mqmdFormat.trim();
@@ -112,11 +117,27 @@ public final class Messages {
             String folderName = folder.getName();
             for (MQRFH2.Element field : folder.getChildren()) {
                 String key = "usr".equals(folderName) ? field.getName() : folderName + "." + field.getName();
-                Object value = field.getValue();
                 // при цепочке RFH2->RFH2 внешний заголовок (настоящие свойства) главнее внутреннего
-                out.putIfAbsent(key, value == null ? "" : String.valueOf(value));
+                out.putIfAbsent(key, fieldValue(field));
             }
         }
+    }
+
+    /**
+     * Значение свойства строкой. Типизированное значение, которое не разбирается (dt='i4' с текстом
+     * "abc" или с пробелами), отдаётся как записано, а не роняет разбор всего сообщения.
+     */
+    static String fieldValue(MQRFH2.Element field) {
+        Object value;
+        try {
+            value = field.getValue();
+        } catch (RuntimeException e) {
+            String raw = field.getContent();
+            return raw == null ? "" : raw;
+        }
+        if (value == null) return "";
+        if (value instanceof byte[] bytes) return hex(bytes); // dt='bin.hex' — иначе "[B@1a2b3c"
+        return String.valueOf(value);
     }
 
     /**
@@ -223,12 +244,37 @@ public final class Messages {
     }
 
     /**
-     * Пытается декодировать тело как текст. Возвращает null, если результат похож на бинарные данные
-     * (заметная доля control-символов или символов замены).
+     * Пытается декодировать тело как текст — для превью (browse, журнал респондера): недекодируемые байты
+     * заменяются на U+FFFD. Возвращает null, если результат похож на бинарные данные
+     * (заметная доля control-символов или символов замены). Само тело отдаёт {@link #decodeTextExactly}.
      */
     public static String tryDecodeText(byte[] body, int ccsid, int encoding) {
         if (body.length == 0) return "";
-        String s = new String(body, charsetFor(ccsid, encoding));
+        return looksLikeText(new String(body, charsetFor(ccsid, encoding)));
+    }
+
+    /**
+     * Тело как текст без потерь: null, если хоть один байт не декодируется в заявленной кодировке
+     * (тогда тело отдаётся байтами как есть) или результат похож на бинарные данные. Нестрогий вариант
+     * заменил бы такие байты на U+FFFD — а после DELETE .../messages/{id} исходных байт уже нигде нет.
+     */
+    public static String decodeTextExactly(byte[] body, int ccsid, int encoding) {
+        if (body.length == 0) return "";
+        String s;
+        try {
+            s = charsetFor(ccsid, encoding).newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(body))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+        return looksLikeText(s);
+    }
+
+    /** s, если он похож на текст; null — если на бинарные данные. */
+    private static String looksLikeText(String s) {
         int suspicious = 0;
         int checked = Math.min(s.length(), 1000);
         if (checked == 0) return null;

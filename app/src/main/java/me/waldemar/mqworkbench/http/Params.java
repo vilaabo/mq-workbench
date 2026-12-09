@@ -2,14 +2,33 @@ package me.waldemar.mqworkbench.http;
 
 import io.javalin.http.Context;
 import me.waldemar.mqworkbench.codec.BadInput;
+import me.waldemar.mqworkbench.codec.DidYouMean;
 import me.waldemar.mqworkbench.codec.HttpCodec;
 
+import java.util.List;
 import java.util.Locale;
 
 /** Разбор параметров запроса: строго, с понятным 400 вместо молчаливого значения по умолчанию. */
 final class Params {
 
     private Params() {}
+
+    /**
+     * Только перечисленные параметры: неизвестный — 400 с подсказкой. Иначе опечатка (?wait=5,
+     * ?correlationid=...) молча игнорируется, и запрос делает не то, что просили: не ждёт, не фильтрует,
+     * а DELETE .../next забирает первое попавшееся сообщение вместо своего.
+     */
+    static void allowOnly(Context ctx, String... allowed) {
+        if (ctx.queryParamMap().isEmpty()) return;
+        List<String> known = List.of(allowed);
+        for (String name : ctx.queryParamMap().keySet()) {
+            if (known.contains(name)) continue;
+            throw new BadInput(BadInput.Kind.UNKNOWN_NAME, "Unknown query parameter '" + name + "'. "
+                    + (known.isEmpty() ? "This endpoint takes no query parameters."
+                            : "Allowed: " + String.join(", ", known) + ".")
+                    + DidYouMean.hint(name, known));
+        }
+    }
 
     static int intQuery(Context ctx, String name, int def, int min, int max) {
         String s = ctx.queryParam(name);
