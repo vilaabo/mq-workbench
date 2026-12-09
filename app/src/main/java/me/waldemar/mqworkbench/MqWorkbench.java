@@ -67,8 +67,8 @@ public final class MqWorkbench {
         // startFromStore не ждёт MQ — только запускает потоки
         try {
             responders.startFromStore(() -> http.start(cfg.apiPort()));
-        } catch (HttpApp.PortInUse e) {
-            // одна строка вместо трассы Jetty; проверка MQ ещё не запущена, респондеры — тоже
+        } catch (HttpApp.PortInUse | ResponderStore.MissingWiremockUrl e) {
+            // одна строка вместо трассы; проверка MQ ещё не запущена, респондеры — тоже, файл не тронут
             log.error(e.getMessage());
             System.exit(1);
             return;

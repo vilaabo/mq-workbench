@@ -303,6 +303,26 @@ class ResponderManagerTest {
     }
 
     @Test
+    void withoutTheServiceWiremockSavedRespondersThatNeedItStopTheStartAndKeepTheFile() throws Exception {
+        String content = """
+                [ {"name": "orders", "requestQueue": "Q"},
+                  {"name": "own", "requestQueue": "Q2", "wiremockUrl": "http://own:8080"} ]
+                """;
+        Path file = Files.writeString(dir.resolve("responders.json"), content);
+        ResponderManager m = manager(file); // без WIREMOCK_URL
+        boolean[] listened = {false};
+
+        ResponderStore.MissingWiremockUrl e = assertThrows(ResponderStore.MissingWiremockUrl.class,
+                () -> m.startFromStore(() -> listened[0] = true));
+
+        assertTrue(e.getMessage().contains("(orders)") && e.getMessage().contains("WIREMOCK_URL"), e.getMessage());
+        assertFalse(listened[0], "the port is not opened");
+        assertTrue(m.list().isEmpty(), "no responder starts, not even the one with its own wiremockUrl");
+        assertEquals(content, Files.readString(file), "the file is left as it was");
+        assertTrue(backups().isEmpty(), "nothing is treated as a broken entry");
+    }
+
+    @Test
     void unreachableWiremockIsReportedWithinTwoSeconds() {
         long start = System.nanoTime();
         String problem = ResponderManager.checkWiremock("http://127.0.0.1:1");
@@ -370,7 +390,7 @@ class ResponderManagerTest {
         Path file = Files.writeString(dir.resolve("responders.json"), """
                 [
                   {"name": "good", "requestQueue": "Q", "wiremockUrl": "http://wiremock:8080"},
-                  {"name": "bad", "requestQueue": "Q"},
+                  {"name": "bad", "wiremockUrl": "http://wiremock:8080"},
                   {"name": "good", "requestQueue": "Q2", "wiremockUrl": "http://wiremock:8080"}
                 ]
                 """);
