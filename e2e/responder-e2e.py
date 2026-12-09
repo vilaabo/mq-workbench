@@ -153,8 +153,10 @@ stat = json.loads(bd)
 check("статистика: received=4", stat["received"] == 4, json.dumps(stat)[:300])
 check("статистика: replied=2", stat["replied"] == 2, json.dumps(stat)[:300])
 check("статистика: silenced=1", stat["silenced"] == 1, json.dumps(stat)[:300])
-check("статистика: errors=1 c 404", stat["errors"] == 1 and "404" in (stat["lastError"] or ""),
-      json.dumps(stat)[:300])
+# WireMock 404 «Request was not matched»: короткий lastError с ближайшим стабом, полный отчёт — в журнале
+check("статистика: errors=1, lastError — «no WireMock stub matched» с ближайшим стабом",
+      stat["errors"] == 1 and "no WireMock stub matched POST /mq/Nope" in (stat["lastError"] or "")
+      and "closest stub" in (stat["lastError"] or ""), json.dumps(stat)[:300])
 
 # 7. Журнал: исходы по каждому сообщению, на 404 — отчёт WireMock о ближайшем стабе
 st, hd, bd = call(MQWB, "GET", "/responders/demo/journal")
