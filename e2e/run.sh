@@ -40,7 +40,7 @@ echo "== building the service"
 echo "== starting mq-workbench on :$API_PORT (log: $LOG)"
 java -Xmx256m -jar app/build/libs/mq-workbench.jar --host=localhost --port="$MQ_PORT" \
   --channel=DEV.APP.SVRCONN --qmgr=QM1 --user=app --password=passw0rd --api-port="$API_PORT" \
-  >"$LOG" 2>&1 &
+  --wiremock-url="http://localhost:$WM_PORT" >"$LOG" 2>&1 &
 PID=$!
 
 echo "== waiting for the queue manager (up to 3 min)"

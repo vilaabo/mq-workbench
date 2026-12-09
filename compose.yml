@@ -1,5 +1,5 @@
 # mq-workbench on a stand; the queue manager and WireMock are existing instances.
-#   cp .env.example .env    # MQ connection and API_TOKEN
+#   cp .env.example .env    # MQ connection, WIREMOCK_URL and API_TOKEN
 #   docker compose up -d --build
 # Swagger UI: http://<host>:8080/swagger
 services:

@@ -74,12 +74,13 @@ java -jar mq-workbench.jar --host=localhost --port=1414 \
 **На общем стенде.** [compose.yml](compose.yml) запускает сервис рядом с уже существующими менеджером очередей и WireMock:
 
 ```bash
-cp .env.example .env    # MQ_HOST, MQ_PORT, MQ_CHANNEL, MQ_QMGR, MQ_USER/MQ_PASSWORD, API_TOKEN
+cp .env.example .env    # MQ_HOST, MQ_PORT, MQ_CHANNEL, MQ_QMGR, MQ_USER/MQ_PASSWORD, WIREMOCK_URL, API_TOKEN
 docker compose up -d --build
 ```
 
 - Образ собирается из исходников, так что JDK на стенде не нужен. Релизные образы: `ghcr.io/vilaabo/mq-workbench:<версия>` (а также `:<major>.<minor>` и `:latest`).
-- Внутри контейнера `localhost` — это сам контейнер: `MQ_HOST` и `wiremockUrl` респондеров должны быть доступны из него (в Docker Desktop хост-машина — `host.docker.internal`).
+- `WIREMOCK_URL` — WireMock стенда: его вызывают респондеры, созданные без `wiremockUrl`, так что в телах запросов адрес не нужен.
+- Внутри контейнера `localhost` — это сам контейнер: `MQ_HOST`, `WIREMOCK_URL` и собственный `wiremockUrl` респондера должны быть доступны из него (в Docker Desktop хост-машина — `host.docker.internal`).
 - Респондеры сохраняются в `/data/responders.json` на томе `responders` и переживают пересоздание контейнера; при запуске через `docker run` смонтируйте том на `/data`.
 - `MQWB_PORT` в `.env` меняет опубликованный порт (по умолчанию `8080`); дополнительные опции JVM — в `JAVA_TOOL_OPTIONS`.
 - Healthcheck контейнера вызывает `/health/live`. При `docker stop` респондеры возвращают в очередь сообщение, которое обрабатывали; `stop_grace_period: 30s` оставляет на это время.
@@ -178,6 +179,8 @@ curl -i -X POST -H "$AUTH" "$MQWB/rpc?requestQueue=APP.REQUEST.Q&replyQueue=APP.
 docker run -d --name wiremock -p 8888:8080 wiremock/wiremock:3.13.2
 ```
 
+Запустите mq-workbench с `--wiremock-url=http://localhost:8888` (или `WIREMOCK_URL`), чтобы респондеры вызывали этот WireMock, не называя его; на стенде это обычно уже настроено.
+
 **Шаг 2 — добавьте два стаба.** Первый отвечает на запросы `CreateOrder`, у которых свойство `channel` равно `web`, а в теле есть `customer`; он возвращает JSON-тело и ставит ответу свойство `status`. Второй отвечает на `CancelOrder` кодом `204`: респондер забирает запрос и **молчит** — так проверяют, как тестируемая система обрабатывает таймаут.
 
 ```bash
@@ -207,11 +210,12 @@ curl -i -X POST http://localhost:8888/__admin/mappings -H 'Content-Type: applica
 curl -i -X PUT -H "$AUTH" "$MQWB/responders/orders-stub" -H 'Content-Type: application/json' -d '{
   "requestQueue": "APP.REQUEST.Q",
   "replyQueue": "APP.REPLY.Q",
-  "wiremockUrl": "http://localhost:8888",
   "description": "Order service stub for the checkout tests",
   "owner": "team-checkout"
 }'
 ```
+
+В теле нет `wiremockUrl`: респондер вызывает WireMock сервиса (`WIREMOCK_URL`), и `GET` показывает этот адрес. Добавьте `"wiremockUrl": "http://…"`, чтобы взять другой — второй WireMock, свой ноутбук при отладке, — или если сервис запущен без `WIREMOCK_URL`.
 
 `201` — создан. Если в ответе есть `warnings`, респондер всё равно работает, но что-то стоит проверить: очередь сейчас не удалось проверить, ту же очередь слушает другой респондер или WireMock не ответил.
 
@@ -464,7 +468,7 @@ SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
 | Поле | Обязательное | По умолчанию | Назначение |
 |---|---|---|---|
 | `requestQueue` | да | — | Очередь, которую слушает респондер |
-| `wiremockUrl` | да | — | Базовый URL WireMock, схема и хост обязательны |
+| `wiremockUrl` | нет, если задан `WIREMOCK_URL` | `WIREMOCK_URL` | Базовый URL WireMock, схема и хост обязательны. Перекрывает `WIREMOCK_URL` сервиса; `GET` показывает адрес, который реально вызывается, и отправка его обратно ничего не меняет |
 | `replyQueue` | нет | — | Очередь ответов, если в запросе нет `ReplyToQ` |
 | `useRequestReplyToQueue` | нет | `true` | Предпочитать `ReplyToQ` запроса (вместе с `ReplyToQMgr`) очереди `replyQueue` |
 | `pathTemplate` | нет | `/mq/{operation}` | Путь стаба; подставляются `{operation}` и `{queue}` (= `requestQueue`). Другие `{…}` или недопустимый путь — `400` сразу |
@@ -498,7 +502,7 @@ SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
 
 **Исходы:** `REPLIED` — ответ отправлен; `SILENCED` — стаб ответил `204`, ответа нет; `STUB_ERROR` — стаб ответил не 2xx или чем-то непригодным, запрос выброшен; `NO_REPLY_QUEUE` — отвечать некуда, выброшен; `RETRYING` — временный сбой, запрос вернулся в очередь для новой попытки; `STUB_UNAVAILABLE` — WireMock недоступен, запрос ждёт в очереди; `GAVE_UP` — выброшен после 3-й попытки; `RETURNED_TO_QUEUE` — респондер остановился или потерял соединение с MQ посреди обработки. Что делать в каждом случае — в [Отладке респондера](#отладка-респондера).
 
-**Сохранение.** С `RESPONDERS_FILE` (`--responders`) каждое изменение через API записывается в этот JSON-файл, а респондеры из него поднимаются вместе с сервисом — на общем стенде они переживают рестарт. Битая запись пропускается с записью в лог, а исходный файл сохраняется как `<файл>.<время>.bak`. Без файла респондеры живут только в памяти. В любом случае они переживают рестарт менеджера очередей (автоматическое переподключение).
+**Сохранение.** С `RESPONDERS_FILE` (`--responders`) каждое изменение через API записывается в этот JSON-файл, а респондеры из него поднимаются вместе с сервисом — на общем стенде они переживают рестарт. Респондер без `wiremockUrl` сохраняется без него: после смены `WIREMOCK_URL` и рестарта сервиса он вызывает новый WireMock. Битая запись пропускается с записью в лог, а исходный файл сохраняется как `<файл>.<время>.bak`. Без файла респондеры живут только в памяти. В любом случае они переживают рестарт менеджера очередей (автоматическое переподключение).
 
 ### Конфигурация
 
@@ -516,6 +520,7 @@ SET AUTHREC PROFILE('DEV.**') OBJTYPE(QUEUE) PRINCIPAL('app') AUTHADD(DSP)
 | `--api-port` | `API_PORT` | `8080` | HTTP-порт |
 | `--api-token` | `API_TOKEN` | — | Требовать `Authorization: Bearer <токен>` |
 | `--responders` | `RESPONDERS_FILE` | — | JSON-файл, в котором респондеры переживают рестарт |
+| `--wiremock-url` | `WIREMOCK_URL` | — | WireMock стенда, например `http://wiremock:8080`: его вызывают респондеры без своего `wiremockUrl`. Проверяется один раз при старте, результат — в логе; неверный URL останавливает запуск |
 
 `MQ_PASSWORD` и `API_TOKEN` задавайте в окружении или `.env`: аргументы командной строки видны всем пользователям хоста в `ps`. Значения в `.env` можно брать в кавычки. Неизвестный аргумент останавливает запуск, так что опечатка вроде `--api-prot=9090` не оставит молча значение по умолчанию.
 
@@ -561,7 +566,7 @@ export API_TOKEN=$(openssl rand -hex 32)   # раздайте команде
 
 ## Разработка
 
-**Тесты.** Unit-тестам менеджер очередей не нужен, они запускаются при сборке: `./gradlew test`. Два e2e-набора гоняются против настоящих IBM MQ и WireMock: `e2e/e2e.py` (основной API) и `e2e/responder-e2e.py` (респондеры), только стандартная библиотека Python 3. Одна команда поднимает IBM MQ и WireMock в контейнерах, собирает сервис и гоняет оба набора: `./e2e/run.sh` (`DOCKER=podman` для podman, `KEEP=1` — оставить контейнеры). Скрипты читают `MQWB_URL` (по умолчанию `http://localhost:18080`), `MQWB_TOKEN` и `WIREMOCK_URL` (по умолчанию `http://localhost:8888`), убирают за собой и ожидают очереди `DEV.QUEUE.1..3`. В GitHub Actions они запускаются на каждом pull request'е и push'е в `main`; **Actions → e2e → Run workflow** повторяет их вручную.
+**Тесты.** Unit-тестам менеджер очередей не нужен, они запускаются при сборке: `./gradlew test`. Два e2e-набора гоняются против настоящих IBM MQ и WireMock: `e2e/e2e.py` (основной API) и `e2e/responder-e2e.py` (респондеры), только стандартная библиотека Python 3. Одна команда поднимает IBM MQ и WireMock в контейнерах, собирает сервис и гоняет оба набора: `./e2e/run.sh` (`DOCKER=podman` для podman, `KEEP=1` — оставить контейнеры). Скрипты читают `MQWB_URL` (по умолчанию `http://localhost:18080`), `MQWB_TOKEN` и `WIREMOCK_URL` (по умолчанию `http://localhost:8888`; сервис должен работать с тем же `--wiremock-url` — так его запускают `run.sh` и CI), убирают за собой и ожидают очереди `DEV.QUEUE.1..3`. В GitHub Actions они запускаются на каждом pull request'е и push'е в `main`; **Actions → e2e → Run workflow** повторяет их вручную.
 
 **Участие.** Issues и pull request'ы приветствуются, на английском или русском. Пожалуйста, держите оба README синхронными. CI собирает проект, гоняет unit-тесты, собирает и запускает Docker-образ и прогоняет оба e2e-набора.
 

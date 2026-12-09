@@ -74,12 +74,13 @@ Check it: `curl http://localhost:8080/health/ready` answers `200` once the queue
 **On a shared stand.** [compose.yml](compose.yml) runs the service next to an existing queue manager and WireMock:
 
 ```bash
-cp .env.example .env    # MQ_HOST, MQ_PORT, MQ_CHANNEL, MQ_QMGR, MQ_USER/MQ_PASSWORD, API_TOKEN
+cp .env.example .env    # MQ_HOST, MQ_PORT, MQ_CHANNEL, MQ_QMGR, MQ_USER/MQ_PASSWORD, WIREMOCK_URL, API_TOKEN
 docker compose up -d --build
 ```
 
 - The image is built from source, so the stand needs no JDK. Release images: `ghcr.io/vilaabo/mq-workbench:<version>` (also `:<major>.<minor>` and `:latest`).
-- Inside the container `localhost` is the container itself: `MQ_HOST` and each responder's `wiremockUrl` must be reachable from it (on Docker Desktop the host machine is `host.docker.internal`).
+- `WIREMOCK_URL` is the stand's WireMock: responders created without `wiremockUrl` call it, so request bodies need no address.
+- Inside the container `localhost` is the container itself: `MQ_HOST`, `WIREMOCK_URL` and a responder's own `wiremockUrl` must be reachable from it (on Docker Desktop the host machine is `host.docker.internal`).
 - Responders are saved to `/data/responders.json` on the `responders` volume and survive re-creating the container; with plain `docker run`, mount a volume on `/data`.
 - `MQWB_PORT` in `.env` changes the published port (default `8080`); extra JVM options go to `JAVA_TOOL_OPTIONS`.
 - The container health check calls `/health/live`. On `docker stop`, responders put the message they were processing back on the queue; `stop_grace_period: 30s` leaves time for that.
@@ -178,6 +179,8 @@ A responder listens on a queue and answers every request with what a WireMock st
 docker run -d --name wiremock -p 8888:8080 wiremock/wiremock:3.13.2
 ```
 
+Start mq-workbench with `--wiremock-url=http://localhost:8888` (or `WIREMOCK_URL`), so that responders call this WireMock without naming it; on a stand it is usually set already.
+
 **Step 2 — add two stubs.** The first answers `CreateOrder` requests whose `channel` property is `web` and whose body has a `customer`; it returns a JSON body and sets the reply property `status`. The second answers `CancelOrder` with `204`: the responder takes the request and **stays silent**, which is how you test the timeout handling of the system under test.
 
 ```bash
@@ -207,11 +210,12 @@ curl -i -X POST http://localhost:8888/__admin/mappings -H 'Content-Type: applica
 curl -i -X PUT -H "$AUTH" "$MQWB/responders/orders-stub" -H 'Content-Type: application/json' -d '{
   "requestQueue": "APP.REQUEST.Q",
   "replyQueue": "APP.REPLY.Q",
-  "wiremockUrl": "http://localhost:8888",
   "description": "Order service stub for the checkout tests",
   "owner": "team-checkout"
 }'
 ```
+
+The body has no `wiremockUrl`: the responder calls the service's WireMock (`WIREMOCK_URL`), and `GET` shows that address. Add `"wiremockUrl": "http://…"` to use another one — a second WireMock, your laptop while debugging — or when the service runs without `WIREMOCK_URL`.
 
 `201` means created. If the answer has `warnings`, the responder runs anyway, but something needs a look: the queue could not be checked right now, another responder listens on the same queue, or WireMock did not answer.
 
@@ -464,7 +468,7 @@ Queues the user may not display are left out by the queue manager. MQ applies th
 | Field | Required | Default | Meaning |
 |---|---|---|---|
 | `requestQueue` | yes | — | Queue to listen on |
-| `wiremockUrl` | yes | — | WireMock base URL, scheme and host required |
+| `wiremockUrl` | no, if `WIREMOCK_URL` is set | `WIREMOCK_URL` | WireMock base URL, scheme and host required. Overrides the service's `WIREMOCK_URL`; `GET` shows the address actually called, and sending it back changes nothing |
 | `replyQueue` | no | — | Reply queue when the request has no `ReplyToQ` |
 | `useRequestReplyToQueue` | no | `true` | Prefer the request's `ReplyToQ` (with `ReplyToQMgr`) over `replyQueue` |
 | `pathTemplate` | no | `/mq/{operation}` | Stub path; `{operation}` and `{queue}` (= `requestQueue`) are substituted. Any other `{…}` or an invalid path is a `400` at once |
@@ -498,7 +502,7 @@ Queues the user may not display are left out by the queue manager. MQ applies th
 
 **Outcomes:** `REPLIED` — reply put; `SILENCED` — the stub answered `204`, no reply; `STUB_ERROR` — the stub answered non-2xx or something unusable, request dropped; `NO_REPLY_QUEUE` — nowhere to reply, dropped; `RETRYING` — temporary failure, back on the queue for another attempt; `STUB_UNAVAILABLE` — WireMock unreachable, the request waits in the queue; `GAVE_UP` — dropped after the 3rd attempt; `RETURNED_TO_QUEUE` — the responder stopped or lost its MQ connection mid-message. What to do about each: [Debugging a responder](#debugging-a-responder).
 
-**Persistence.** With `RESPONDERS_FILE` (`--responders`) every change made through the API is written to that JSON file, and its responders start with the service — on a shared stand they survive restarts. A broken entry is skipped and logged, and the original file is kept as `<file>.<timestamp>.bak`. Without the file, responders live in memory only. Either way they survive queue manager restarts (automatic reconnect).
+**Persistence.** With `RESPONDERS_FILE` (`--responders`) every change made through the API is written to that JSON file, and its responders start with the service — on a shared stand they survive restarts. A responder without `wiremockUrl` is saved without it: after `WIREMOCK_URL` changes and the service restarts, it calls the new WireMock. A broken entry is skipped and logged, and the original file is kept as `<file>.<timestamp>.bak`. Without the file, responders live in memory only. Either way they survive queue manager restarts (automatic reconnect).
 
 ### Configuration
 
@@ -516,6 +520,7 @@ Sources in priority order: command line → environment variables → a `.env` f
 | `--api-port` | `API_PORT` | `8080` | HTTP port |
 | `--api-token` | `API_TOKEN` | — | Require `Authorization: Bearer <token>` |
 | `--responders` | `RESPONDERS_FILE` | — | JSON file that keeps responders across restarts |
+| `--wiremock-url` | `WIREMOCK_URL` | — | WireMock of the stand, e.g. `http://wiremock:8080`: responders without their own `wiremockUrl` call it. Checked once at start, the result goes to the log; an invalid URL stops the start |
 
 Put `MQ_PASSWORD` and `API_TOKEN` in the environment or `.env`: command-line arguments are visible to every user of the host in `ps`. Values in `.env` may be quoted. An unknown option stops the start, so a typo such as `--api-prot=9090` cannot leave the default in place silently.
 
@@ -561,7 +566,7 @@ Without a token the API is open to anyone who can reach the port — fine on a l
 
 ## Development
 
-**Tests.** Unit tests need no queue manager and run with the build: `./gradlew test`. Two end-to-end suites run against a real IBM MQ and WireMock: `e2e/e2e.py` (core API) and `e2e/responder-e2e.py` (responders), Python 3 standard library only. One command starts IBM MQ and WireMock in containers, builds the service and runs both: `./e2e/run.sh` (`DOCKER=podman` for podman, `KEEP=1` to keep the containers). The scripts honour `MQWB_URL` (default `http://localhost:18080`), `MQWB_TOKEN` and `WIREMOCK_URL` (default `http://localhost:8888`), clean up after themselves and expect `DEV.QUEUE.1..3`. In GitHub Actions they run on every pull request and push to `main`; **Actions → e2e → Run workflow** repeats them on demand.
+**Tests.** Unit tests need no queue manager and run with the build: `./gradlew test`. Two end-to-end suites run against a real IBM MQ and WireMock: `e2e/e2e.py` (core API) and `e2e/responder-e2e.py` (responders), Python 3 standard library only. One command starts IBM MQ and WireMock in containers, builds the service and runs both: `./e2e/run.sh` (`DOCKER=podman` for podman, `KEEP=1` to keep the containers). The scripts honour `MQWB_URL` (default `http://localhost:18080`), `MQWB_TOKEN` and `WIREMOCK_URL` (default `http://localhost:8888`; the service must run with the same `--wiremock-url`, as `run.sh` and CI start it), clean up after themselves and expect `DEV.QUEUE.1..3`. In GitHub Actions they run on every pull request and push to `main`; **Actions → e2e → Run workflow** repeats them on demand.
 
 **Contributing.** Issues and pull requests are welcome, in English or Russian. Please keep the two READMEs in sync. CI builds the project, runs the unit tests, builds and starts the Docker image, and runs both e2e suites.
 

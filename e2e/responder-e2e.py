@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """E2E-тесты WireMock-респондера: mq-workbench (MQWB_URL, дефолт :18080), WireMock (WIREMOCK_URL,
-дефолт :8888), IBM MQ в Docker. Токен сервиса, если он задан, — в MQWB_TOKEN."""
+дефолт :8888), IBM MQ в Docker. Токен сервиса, если он задан, — в MQWB_TOKEN. Сервис запущен с
+--wiremock-url, равным WIREMOCK_URL (так делают e2e/run.sh и CI): один респондер создаётся без wiremockUrl."""
 import json
 import os
 import time
@@ -39,7 +40,8 @@ def check(name, cond, info=""):
 
 # --- подготовка: чистые очереди, чистый WireMock, стабы ---
 # респондеры сохраняются в RESPONDERS_FILE: хвост от упавшего прогона мог пережить рестарт
-call(MQWB, "DELETE", "/responders/demo")
+for name in ("demo", "demo-default"):
+    call(MQWB, "DELETE", f"/responders/{name}")
 for q in ("DEV.QUEUE.1", "DEV.QUEUE.2", "DEV.QUEUE.3"):
     call(MQWB, "DELETE", f"/queues/{q}/messages")
 call(WM, "DELETE", "/__admin/mappings")
@@ -213,6 +215,41 @@ check("удалённый респондер -> 404", st == 404, f"{st}")
 st, hd, bd = call(MQWB, "GET", "/responders")
 # на общем стенде у команды могут быть свои респондеры — проверяем только свой
 check("demo нет в списке", all(r["name"] != "demo" for r in json.loads(bd)), bd[:200])
+
+# 13. Респондер без wiremockUrl отвечает через WireMock сервиса (--wiremock-url / WIREMOCK_URL).
+# DEV.QUEUE.2 после шагов 11-12 не пуста — этот слушает DEV.QUEUE.1
+cfg_default = {"requestQueue": "DEV.QUEUE.1", "replyQueue": "DEV.QUEUE.3"}
+st, hd, bd = call(MQWB, "PUT", "/responders/demo-default", json.dumps(cfg_default).encode(),
+                  {"Content-Type": "application/json"})
+r = json.loads(bd) if st in (200, 201) else {}
+check("респондер без wiremockUrl -> 201", st == 201, f"{st} {bd[:300]}")
+check("в ответе PUT — WireMock сервиса", r.get("wiremockUrl") == WM, json.dumps(r)[:300])
+st, hd, bd = call(MQWB, "POST", "/rpc?requestQueue=DEV.QUEUE.1&replyQueue=DEV.QUEUE.3&timeoutSeconds=30",
+                  json.dumps({"loanId": 779}).encode(),
+                  {"Content-Type": "application/json",
+                   "X-MQ-Properties": '{"operation": "CreateOrder"}'})
+check("rpc через респондер без wiremockUrl: тело стаба",
+      st == 200 and json.loads(bd) == {"result": "approved", "orderId": 42}, f"{st} {bd[:300]}")
+st, hd, current = call(MQWB, "GET", "/responders/demo-default")
+got = json.loads(current) if st == 200 else {}
+check("GET показывает действующий wiremockUrl", got.get("wiremockUrl") == WM, json.dumps(got)[:300])
+st, hd, bd = call(MQWB, "GET", "/responders/demo-default/journal")
+journal = json.loads(bd) if st == 200 else []
+check("журнал: стаб вызван по адресу WireMock сервиса",
+      bool(journal) and (journal[0].get("stub") or {}).get("url") == WM + "/mq/CreateOrder",
+      json.dumps(journal[0].get("stub") if journal else None)[:300])
+# вывод GET обратно в PUT и повтор тела без wiremockUrl — без рестарта: счётчики и журнал на месте
+st, hd, bd = call(MQWB, "PUT", "/responders/demo-default", current, {"Content-Type": "application/json"})
+back = json.loads(bd) if st == 200 else {}
+check("PUT вывода GET -> 200 без рестарта", st == 200 and back.get("startedAt") == got.get("startedAt")
+      and back.get("replied") == 1, f"{st} {bd[:300]}")
+st, hd, bd = call(MQWB, "PUT", "/responders/demo-default", json.dumps(cfg_default).encode(),
+                  {"Content-Type": "application/json"})
+again = json.loads(bd) if st == 200 else {}
+check("повтор PUT без wiremockUrl -> 200 без рестарта", st == 200 and again.get("startedAt") == got.get("startedAt")
+      and again.get("replied") == 1, f"{st} {bd[:300]}")
+st, hd, bd = call(MQWB, "DELETE", "/responders/demo-default")
+check("респондер без wiremockUrl удалён", st == 200, f"{st} {bd[:200]}")
 
 # --- уборка ---
 for q in ("DEV.QUEUE.1", "DEV.QUEUE.2", "DEV.QUEUE.3"):
