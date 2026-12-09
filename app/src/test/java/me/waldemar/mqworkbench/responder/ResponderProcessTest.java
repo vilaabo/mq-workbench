@@ -32,6 +32,7 @@ import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -260,20 +261,147 @@ class ResponderProcessTest {
         assertEquals(DeliveryOutcome.SILENCED, r.journal(1).get(0).outcome());
     }
 
+    /** Настоящий ответ WireMock 3.13, когда ни один стаб не подошёл: ближайший стаб с именем. */
+    private static final String NEAR_MISS = """
+
+                                                           Request was not matched
+                                                           =======================
+
+            -----------------------------------------------------------------------------------------------------------------------
+            | Closest stub                                             | Request                                                  |
+            -----------------------------------------------------------------------------------------------------------------------
+                                                                       |
+            dictionary-service: financial_sources_iabs (фильтр code)   |
+                                                                       |
+            POST                                                       | POST
+            [path] /dictionary-service/service/dictionary/list         | /mq/CreateOrder                                     <<<<< URL does not match
+                                                                       |
+            $.name [equalTo] financial_sources_iabs                    | {"probe":true}                                      <<<<< Body does not match
+                                                                       |
+            -----------------------------------------------------------------------------------------------------------------------
+            """;
+
+    /** Ближайший стаб без имени: WireMock показывает его метод и URL. */
+    private static final String NEAR_MISS_UNNAMED = """
+
+                                                           Request was not matched
+                                                           =======================
+
+            -----------------------------------------------------------------------------------------------------------------------
+            | Closest stub                                             | Request                                                  |
+            -----------------------------------------------------------------------------------------------------------------------
+                                                                       |
+            POST                                                       | POST
+            /mq/CreateOrdr                                             | /mq/CreateOrder                                     <<<<< URL does not match
+                                                                       |
+            X-MQ-Queue: REQ.Q                                          | X-MQ-Queue: OTHER.Q                                 <<<<< Header does not match
+                                                                       |
+                                                                       |
+            -----------------------------------------------------------------------------------------------------------------------
+            """;
+
+    /** Длинное имя и URL WireMock переносит на следующие строки левой колонки. */
+    private static final String NEAR_MISS_WRAPPED = """
+
+                                                           Request was not matched
+                                                           =======================
+
+            -----------------------------------------------------------------------------------------------------------------------
+            | Closest stub                                             | Request                                                  |
+            -----------------------------------------------------------------------------------------------------------------------
+                                                                       |
+            orders | a very long stub name that certainly does not     |
+            fit into the left column of the report                     |
+                                                                       |
+            POST                                                       | POST
+            /mq/CreateOrder/with/a/very/long/path/that/also/does/not/  | /mq/CreateOrder                                     <<<<< URL does not match
+            fit/into/the/column                                        |
+                                                                       |
+                                                                       |
+            -----------------------------------------------------------------------------------------------------------------------
+            """;
+
     @Test
-    void unmatchedStubKeepsWiremockNearMissReport() throws Exception {
-        stub = respond(404, "Request was not matched\n=======================\nClosest stub: /mq/CreateOrdr",
-                "Content-Type", "text/plain");
+    void unmatchedStubIsOneShortLineAndTheReportStaysInTheJournal() throws Exception {
+        stub = respond(404, NEAR_MISS, "Content-Type", "text/plain;charset=UTF-8");
         Responder r = responder();
 
         assertEquals(Disposition.COMMIT, r.process(request(), capture()), "a non-2xx is final: message dropped");
         assertTrue(sent.isEmpty());
         assertEquals(1, r.status().errors());
-        assertTrue(r.status().lastError().contains("404"), r.status().lastError());
-        assertTrue(r.status().lastError().contains("Request was not matched"), r.status().lastError());
+        String expected = "no WireMock stub matched POST /mq/CreateOrder; closest stub: dictionary-service: "
+                + "financial_sources_iabs (фильтр code). Full report: GET /responders/t/journal?outcome=STUB_ERROR";
+        assertEquals(expected, r.status().lastError());
         JournalEntry e = r.journal(1).get(0);
         assertEquals(DeliveryOutcome.STUB_ERROR, e.outcome());
-        assertTrue(e.stub().bodyPreview().contains("Closest stub: /mq/CreateOrdr"), e.stub().bodyPreview());
+        assertEquals(expected, e.error());
+        assertEquals(404, e.stub().status());
+        assertEquals(NEAR_MISS, e.stub().bodyPreview(), "the whole report is in the journal");
+    }
+
+    @Test
+    void unnamedClosestStubIsShownByMethodAndUrl() throws Exception {
+        stub = respond(404, NEAR_MISS_UNNAMED, "Content-Type", "text/plain;charset=UTF-8");
+        Responder r = responder();
+        r.process(request(), capture());
+        assertEquals("no WireMock stub matched POST /mq/CreateOrder; closest stub: POST /mq/CreateOrdr. "
+                + "Full report: GET /responders/t/journal?outcome=STUB_ERROR", r.status().lastError());
+
+        assertEquals("orders | a very long stub name that certainly does not fit into the left column of the report",
+                NearMissReport.closestStub(NEAR_MISS_WRAPPED));
+        // любой метод и шаблон пути — тоже как есть
+        assertEquals("ANY [path regex] /mq/Create.*", NearMissReport.closestStub(NEAR_MISS_UNNAMED
+                .replace(String.format("%-59s| POST", "POST"), String.format("%-59s| POST", "ANY"))
+                .replace(String.format("%-59s|", "/mq/CreateOrdr"),
+                        String.format("%-59s|", "[path regex] /mq/Create.*"))));
+    }
+
+    @Test
+    void wiremockWithoutStubsIsSaidSo() throws Exception {
+        // так WireMock 3.13 отвечает, когда в нём нет ни одного маппинга
+        stub = respond(404, "No response could be served as there are no stub mappings in this WireMock instance.",
+                "Content-Type", "text/plain;charset=UTF-8");
+        Responder r = responder();
+        r.process(request(), capture());
+        assertEquals("no WireMock stub matched POST /mq/CreateOrder: WireMock has no stubs "
+                + "(mappings not loaded, or wrong wiremockUrl?)", r.status().lastError());
+        assertEquals(DeliveryOutcome.STUB_ERROR, r.journal(1).get(0).outcome());
+    }
+
+    @Test
+    void unrecognisedNotFoundBodyGetsAGenericLine() throws Exception {
+        String body = "Request was not matched\n=======================\nClosest stub: /mq/CreateOrdr";
+        stub = respond(404, body, "Content-Type", "text/plain");
+        Responder r = responder();
+        r.process(request(), capture());
+        assertEquals("no WireMock stub matched POST /mq/CreateOrder; see the journal: "
+                + "GET /responders/t/journal?outcome=STUB_ERROR", r.status().lastError());
+        assertEquals(body, r.journal(1).get(0).stub().bodyPreview());
+
+        // разбор не падает ни на чём
+        for (String junk : new String[]{null, "", "| Closest stub", "| Closest stub |\n---\n", "<html>404</html>",
+                "| Closest stub   | Request |\n" + "-".repeat(20) + "\n" + "-".repeat(20) + "\n"}) {
+            assertNull(NearMissReport.closestStub(junk), String.valueOf(junk));
+        }
+        assertNotNull(NearMissReport.closestStub(NEAR_MISS.replace("\n", "\r\n")), "CRLF line ends");
+    }
+
+    @Test
+    void stubThatAnswers404ItselfKeepsStatusAndBody() throws Exception {
+        // стаб негативного сценария: WireMock нашёл его и помечает ответ заголовком Matched-Stub-Id
+        stub = respond(404, "order not found", "Matched-Stub-Id", "dd187f43-3da1-4568-aa6a-883a453f0549");
+        Responder r = responder();
+        r.process(request(), capture());
+        assertEquals("WireMock returned HTTP 404 for operation=CreateOrder: order not found", r.status().lastError());
+    }
+
+    @Test
+    void otherStatusesKeepStatusAndBodySnippet() throws Exception {
+        stub = respond(500, "boom\n  stack", "Content-Type", "text/plain");
+        Responder r = responder();
+        r.process(request(), capture());
+        assertEquals("WireMock returned HTTP 500 for operation=CreateOrder: boom stack", r.status().lastError());
+        assertEquals(DeliveryOutcome.STUB_ERROR, r.journal(1).get(0).outcome());
     }
 
     @Test

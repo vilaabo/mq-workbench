@@ -329,7 +329,7 @@ Look at `GET /responders/{name}` (`state`, counters, `lastError`) and at the jou
 | `state: RECONNECTING` | The queue manager is unreachable or the queue cannot be opened | Read `lastError`; it reconnects by itself (pause grows up to 30 s) |
 | `state: STUB_UNAVAILABLE`, outcome `STUB_UNAVAILABLE`, `retried` grows | WireMock does not answer at `wiremockUrl` (in Docker, `localhost` is the container) | Start WireMock or fix `wiremockUrl`; requests wait in the queue, nothing is lost |
 | `received` stays 0 | Requests go to another queue or queue manager, or someone else takes them first | Browse `requestQueue`; check `GET /responders` for a second listener |
-| outcome `STUB_ERROR`, `stub.status: 404` | No stub matched: URL `/mq/{operation}`, header or body matcher | `stub.bodyPreview` has WireMock's near-miss report; `operation: "unknown"` means the request has no `operation` property |
+| outcome `STUB_ERROR`, `stub.status: 404` | No stub matched: URL `/mq/{operation}`, header or body matcher | `lastError` names the closest stub (or says WireMock has no stubs); the full near-miss report is in `stub.bodyPreview`; `operation: "unknown"` means the request has no `operation` property |
 | outcome `STUB_ERROR`, other status or "Unusable stub response" | The stub answered 4xx/5xx, or an invalid `X-MQ-*` value | Fix the mapping; see `error` |
 | outcome `NO_REPLY_QUEUE` | The request has no `ReplyToQ` and the responder no `replyQueue` | Set `replyQueue` |
 | outcome `RETRYING`, then `GAVE_UP` | The stub was slower than `wiremockTimeoutSeconds`, or the reply could not be put (missing or full reply queue, no permission) | Read `error`; after 3 attempts the request is dropped |

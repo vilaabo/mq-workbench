@@ -20,6 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -308,8 +309,7 @@ public class Responder implements Runnable {
             return Disposition.COMMIT;
         }
         if (resp.status() < 200 || resp.status() >= 300) {
-            return dropped(DeliveryOutcome.STUB_ERROR, d, call, "WireMock returned HTTP " + resp.status()
-                    + " for operation=" + d.operation + snippet(call.bodyPreview()));
+            return dropped(DeliveryOutcome.STUB_ERROR, d, call, stubError(url, d.operation, resp, call.bodyPreview()));
         }
 
         String replyQueue;
@@ -508,6 +508,38 @@ public class Responder implements Runnable {
     private static String preview(StubClient.Response resp) {
         byte[] body = resp.body();
         return body == null || body.length == 0 ? null : truncate(new String(body, responseCharset(resp)));
+    }
+
+    /**
+     * Текст ошибки для не-2xx: статус и начало тела. Кроме 404 «ни один стаб не подошёл» — его WireMock
+     * отвечает таблицей на десятки строк, а в лог и lastError идёт одна строка с ближайшим стабом; сам отчёт
+     * остаётся в stub.bodyPreview журнала. Стаб, который отвечает 404 сам, WireMock помечает заголовком
+     * Matched-Stub-Id — такой ответ не промах.
+     */
+    private String stubError(String url, String operation, StubClient.Response resp, String preview) {
+        if (resp.status() != 404 || resp.header("Matched-Stub-Id") != null) {
+            return "WireMock returned HTTP " + resp.status() + " for operation=" + operation + snippet(preview);
+        }
+        String report = resp.body() == null ? "" : new String(resp.body(), responseCharset(resp));
+        String unmatched = "no WireMock stub matched POST " + requestPath(url);
+        String journal = "GET /responders/" + cfg.name() + "/journal?outcome=STUB_ERROR";
+        if (NearMissReport.noStubs(report)) {
+            return unmatched + ": WireMock has no stubs (mappings not loaded, or wrong wiremockUrl?)";
+        }
+        String closest = NearMissReport.closestStub(report);
+        return closest == null
+                ? unmatched + "; see the journal: " + journal
+                : unmatched + "; closest stub: " + closest + ". Full report: " + journal;
+    }
+
+    /** Путь запроса, как его видит WireMock: без схемы и хоста. */
+    private static String requestPath(String url) {
+        try {
+            URI uri = URI.create(url);
+            return uri.getRawQuery() == null ? uri.getRawPath() : uri.getRawPath() + "?" + uri.getRawQuery();
+        } catch (IllegalArgumentException e) {
+            return url;
+        }
     }
 
     private static String snippet(String preview) {

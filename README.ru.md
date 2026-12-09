@@ -329,7 +329,7 @@ curl -i -X DELETE -H "$AUTH" "$MQWB/responders/orders-stub"
 | `state: RECONNECTING` | Менеджер очередей недоступен или очередь не открывается | Читать `lastError`; переподключается сам (пауза растёт до 30 с) |
 | `state: STUB_UNAVAILABLE`, исход `STUB_UNAVAILABLE`, растёт `retried` | WireMock не отвечает по `wiremockUrl` (в Docker `localhost` — это сам контейнер) | Запустить WireMock или исправить `wiremockUrl`; запросы ждут в очереди, ничего не теряется |
 | `received` остаётся 0 | Запросы уходят в другую очередь или на другой менеджер, или их раньше забирает кто-то другой | Просмотреть `requestQueue`; поискать в `GET /responders` второго слушателя |
-| исход `STUB_ERROR`, `stub.status: 404` | Ни один стаб не подошёл: URL `/mq/{operation}`, матчер заголовка или тела | В `stub.bodyPreview` — отчёт WireMock о ближайшем стабе; `operation: "unknown"` значит, что у запроса нет свойства `operation` |
+| исход `STUB_ERROR`, `stub.status: 404` | Ни один стаб не подошёл: URL `/mq/{operation}`, матчер заголовка или тела | `lastError` называет ближайший стаб (или сообщает, что в WireMock нет стабов); полный отчёт WireMock — в `stub.bodyPreview`; `operation: "unknown"` значит, что у запроса нет свойства `operation` |
 | исход `STUB_ERROR`, другой статус или «Unusable stub response» | Стаб ответил 4xx/5xx или прислал некорректное значение `X-MQ-*` | Исправить маппинг; см. `error` |
 | исход `NO_REPLY_QUEUE` | У запроса нет `ReplyToQ`, а у респондера — `replyQueue` | Задать `replyQueue` |
 | исход `RETRYING`, затем `GAVE_UP` | Стаб отвечал дольше `wiremockTimeoutSeconds` или ответ не удалось положить (нет очереди ответов, она полна, нет прав) | Читать `error`; после 3 попыток запрос выбрасывается |
