@@ -7,7 +7,9 @@ import io.javalin.openapi.OpenApiRequired;
 
 /**
  * Конфигурация респондера — фонового слушателя, который превращает WireMock в заглушку MQ-интеграции.
- * Null-поля заменяются дефолтами в {@link #normalized()}.
+ * Null-поля заменяются дефолтами в {@link #normalized()}; кроме wiremockUrl: без него респондер следует
+ * за WireMock сервиса (WIREMOCK_URL), и подставляется тот только в работающую копию —
+ * {@link #withDefaultWiremockUrl(String)}, — а не в то, что хранится и пишется в файл.
  */
 public record ResponderConfig(
         @OpenApiDescription("Unique responder name: latin letters, digits, '.', '_' and '-', up to 64 characters. "
@@ -25,8 +27,9 @@ public record ResponderConfig(
         @OpenApiExample("APP.REPLY.Q")
         String replyQueue,
 
-        @OpenApiRequired
-        @OpenApiDescription("WireMock base URL, scheme and host required")
+        @OpenApiDescription("WireMock base URL, scheme and host required. Optional when the service runs with "
+                + "WIREMOCK_URL (--wiremock-url): without it the responder calls the service's WireMock; set it "
+                + "to override that (a second WireMock, local debugging)")
         @OpenApiExample("http://localhost:8888")
         String wiremockUrl,
 
@@ -83,6 +86,17 @@ public record ResponderConfig(
                 correlation, wiremockTimeoutSeconds, useRequestReplyToQueue, description, owner);
     }
 
+    /**
+     * Действующая конфигурация: без своего wiremockUrl — с WireMock сервиса (null — его нет).
+     * Свой адрес всегда важнее.
+     */
+    @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
+    public ResponderConfig withDefaultWiremockUrl(String defaultWiremockUrl) {
+        if (wiremockUrl != null || defaultWiremockUrl == null) return this;
+        return new ResponderConfig(name, requestQueue, replyQueue, defaultWiremockUrl, pathTemplate,
+                operationProperty, correlation, wiremockTimeoutSeconds, useRequestReplyToQueue, description, owner);
+    }
+
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public ResponderConfig normalized() {
         String path = pathTemplate == null || pathTemplate.isBlank() ? "/mq/{operation}" : pathTemplate.trim();
@@ -91,7 +105,8 @@ public record ResponderConfig(
                 name,
                 requestQueue,
                 replyQueue,
-                wiremockUrl == null ? null : wiremockUrl.trim().replaceAll("/+$", ""),
+                // пустая строка (поле очищено в Swagger UI) — то же, что «не задан»
+                wiremockUrl == null || wiremockUrl.isBlank() ? null : wiremockUrl.trim().replaceAll("/+$", ""),
                 path,
                 operationProperty == null || operationProperty.isBlank() ? "operation" : operationProperty,
                 canonicalCorrelation(correlation),
@@ -105,7 +120,10 @@ public record ResponderConfig(
         return s == null || s.isBlank() ? null : s.trim();
     }
 
-    /** Бросает IllegalArgumentException с понятным текстом, если конфигурация неполна. */
+    /**
+     * Бросает IllegalArgumentException с понятным текстом, если конфигурация неполна. Проверяется действующая
+     * конфигурация, то есть уже с WireMock сервиса, если своего адреса нет.
+     */
     @OpenApiIgnore // метод, а не поле конфигурации — в схему запроса не входит
     public void validate() {
         require(name, "name");
@@ -115,7 +133,10 @@ public record ResponderConfig(
                     + "or '-', starting with a letter or digit; got: " + name);
         }
         require(requestQueue, "requestQueue");
-        require(wiremockUrl, "wiremockUrl");
+        if (wiremockUrl == null || wiremockUrl.isBlank()) {
+            throw new IllegalArgumentException("Missing wiremockUrl: set it in the responder or start the service "
+                    + "with WIREMOCK_URL (--wiremock-url)");
+        }
         try {
             java.net.URI uri = java.net.URI.create(wiremockUrl);
             String scheme = uri.getScheme();

@@ -23,6 +23,8 @@ import java.util.List;
 /**
  * Файл респондеров (--responders / RESPONDERS_FILE): JSON-массив конфигураций. Читается при старте
  * и перезаписывается после каждого изменения через API — на общем стенде респондеры переживают рестарт.
+ * Конфигурации хранятся такими, какими их задали: без wiremockUrl — значит «WireMock сервиса», и после
+ * смены WIREMOCK_URL и рестарта такие респондеры зовут новый адрес.
  *
  * Запись атомарная (временный файл + move): падение посреди записи не оставит полфайла. Если при старте
  * что-то из файла не принято, исходник сначала копируется в .bak — первая же запись не сотрёт чужую правку.
@@ -46,8 +48,12 @@ public final class ResponderStore {
         return file;
     }
 
-    /** Записи, которые удалось разобрать. Отсутствующий файл — пустой набор, а не ошибка. */
-    List<ResponderConfig> load() {
+    /**
+     * Записи, которые удалось разобрать, — как они записаны (wiremockUrl не подставляется). Запись без
+     * wiremockUrl годится, только если у сервиса есть WireMock (defaultWiremockUrl не null). Отсутствующий
+     * файл — пустой набор, а не ошибка.
+     */
+    List<ResponderConfig> load(String defaultWiremockUrl) {
         if (!Files.exists(file)) {
             log.info("Responders file {} does not exist yet; it will be created on the first change", file);
             return List.of();
@@ -70,7 +76,7 @@ public final class ResponderStore {
         for (JsonNode node : root) {
             try {
                 ResponderConfig cfg = json.treeToValue(node, ResponderConfig.class).normalized();
-                cfg.validate();
+                cfg.withDefaultWiremockUrl(defaultWiremockUrl).validate();
                 configs.add(cfg);
             } catch (Exception e) {
                 rejected = true;

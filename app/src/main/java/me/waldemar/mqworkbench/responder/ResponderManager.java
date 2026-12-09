@@ -28,6 +28,10 @@ import java.util.function.Predicate;
 /**
  * Реестр респондеров: создание, замена, остановка, статистика. Изменения сериализуются одним замком
  * (чтение — без него); при заданном файле респондеров каждое изменение сразу пишется в файл.
+ *
+ * <p>Респондер без своего wiremockUrl следует за WireMock сервиса (WIREMOCK_URL). Конфигурация живёт в двух
+ * видах: заданная (в {@code desired} и в файле — без wiremockUrl, если его не задали) и действующая (у
+ * работающего {@link Responder}, в GET и в вызовах стаба — с адресом, который реально вызывается).
  */
 public class ResponderManager {
 
@@ -90,19 +94,27 @@ public class ResponderManager {
     private final ResponderStore store;
     private final QueueProbe probe;
     private final StubProbe stubProbe;
+    /** WireMock сервиса для респондеров без своего wiremockUrl; null — его нет, и wiremockUrl обязателен. */
+    private final String defaultWiremockUrl;
+    /** Работающие респондеры; у каждого — действующая конфигурация. */
     private final Map<String, Responder> running = new ConcurrentHashMap<>();
-    /** Что должно работать (и что пишется в файл); под lock. */
+    /** Что должно работать (и что пишется в файл) — в заданном виде; под lock. */
     private final Map<String, ResponderConfig> desired = new LinkedHashMap<>();
     private final ReentrantLock lock = new ReentrantLock();
 
-    /** store == null — респондеры живут только в памяти процесса. */
+    /** store == null — респондеры живут только в памяти процесса. Без WireMock сервиса. */
     public ResponderManager(MqConnectionFactory mqFactory, ResponderStore store) {
+        this(mqFactory, store, (String) null);
+    }
+
+    /** defaultWiremockUrl — WIREMOCK_URL: его вызывают респондеры без своего wiremockUrl; null — его нет. */
+    public ResponderManager(MqConnectionFactory mqFactory, ResponderStore store, String defaultWiremockUrl) {
         this(mqFactory, store, queue -> mqFactory.withQueueManager(qMgr -> {
             MQQueue q = qMgr.accessQueue(queue,
                     MQConstants.MQOO_INPUT_AS_Q_DEF | MQConstants.MQOO_FAIL_IF_QUIESCING);
             q.close();
             return null;
-        }), ResponderManager::checkWiremock);
+        }), ResponderManager::checkWiremock, defaultWiremockUrl);
     }
 
     /** Для тестов: WireMock не проверяется. */
@@ -111,10 +123,16 @@ public class ResponderManager {
     }
 
     ResponderManager(MqConnectionFactory mqFactory, ResponderStore store, QueueProbe probe, StubProbe stubProbe) {
+        this(mqFactory, store, probe, stubProbe, null);
+    }
+
+    ResponderManager(MqConnectionFactory mqFactory, ResponderStore store, QueueProbe probe, StubProbe stubProbe,
+                     String defaultWiremockUrl) {
         this.mqFactory = mqFactory;
         this.store = store;
         this.probe = probe;
         this.stubProbe = stubProbe;
+        this.defaultWiremockUrl = defaultWiremockUrl;
     }
 
     boolean persistent() {
@@ -129,16 +147,17 @@ public class ResponderManager {
         if (store == null) return;
         lock.lock();
         try {
-            for (ResponderConfig cfg : store.load()) {
+            for (ResponderConfig cfg : store.load(defaultWiremockUrl)) {
                 if (desired.containsKey(cfg.name())) {
                     log.error("Duplicate responder name '{}' in {} — the later entry is skipped",
                             cfg.name(), store.file());
                     continue;
                 }
-                start(cfg);
+                // в файле — как задано: без wiremockUrl респондер зовёт WireMock сервиса, каким он стал сейчас
+                Responder r = start(effective(cfg));
                 desired.put(cfg.name(), cfg);
-                log.info("Responder '{}' restored from {}: {} -> {}", cfg.name(), store.file(),
-                        cfg.requestQueue(), cfg.wiremockUrl());
+                log.info("Responder '{}' restored from {}: {} -> {}{}", cfg.name(), store.file(),
+                        cfg.requestQueue(), r.config().wiremockUrl(), cfg.wiremockUrl() == null ? " (WIREMOCK_URL)" : "");
             }
         } finally {
             lock.unlock();
@@ -148,9 +167,10 @@ public class ResponderManager {
     /** POST и PUT с If-None-Match: *: только создание; занятое имя — {@link Conflict}. */
     public ResponderStatus create(ResponderConfig raw) {
         ResponderConfig cfg = prepare(raw);
+        ResponderConfig effective = effective(cfg);
         List<String> warnings = new ArrayList<>();
         // до замка: WireMock может думать до двух секунд, другие изменения ждать этого не должны
-        String stub = stubProbe.problem(cfg.wiremockUrl());
+        String stub = stubProbe.problem(effective.wiremockUrl());
         lock.lock();
         try {
             Responder existing = running.get(cfg.name());
@@ -165,7 +185,7 @@ public class ResponderManager {
             addIfPresent(warnings, probe(cfg.requestQueue()));
             addIfPresent(warnings, sharedQueue(cfg));
             addIfPresent(warnings, stub);
-            Responder r = start(cfg);
+            Responder r = start(effective);
             desired.put(cfg.name(), cfg);
             persist();
             return r.status().withWarnings(warnings);
@@ -183,12 +203,20 @@ public class ResponderManager {
     /**
      * PUT: создать или заменить. Та же конфигурация — ничего не перезапускается (статистика и журнал
      * сохраняются), поэтому PUT можно звать в подготовке каждого теста.
+     *
+     * <p>«Та же» — по действующим значениям: обе конфигурации с WireMock сервиса, если своего адреса нет.
+     * Поэтому вывод GET (в нём wiremockUrl — действующий адрес) и повтор тела без wiremockUrl ничего не
+     * перезапускают. При совпадении остаётся то, что уже хранится: PUT с явным wiremockUrl, равным
+     * WIREMOCK_URL, у респондера, который хранится без адреса, считается неизменным, и респондер по-прежнему
+     * следует за WIREMOCK_URL — иначе отправленный обратно вывод GET молча привязал бы его к нынешнему адресу,
+     * и следующая смена WIREMOCK_URL его бы не коснулась.
      */
     public Upsert put(String name, ResponderConfig raw) {
         requireSameName(name, raw);
         ResponderConfig cfg = prepare(raw.withName(name));
+        ResponderConfig effective = effective(cfg);
         List<String> warnings = new ArrayList<>();
-        String stub = stubProbe.problem(cfg.wiremockUrl());
+        String stub = stubProbe.problem(effective.wiremockUrl());
         lock.lock();
         try {
             Responder existing = running.get(name);
@@ -196,8 +224,9 @@ public class ResponderManager {
                 throw new Conflict("The previous responder '" + name + "' is still stopping; "
                         + "repeat the request in a few seconds", true);
             }
-            if (existing != null && existing.config().equals(cfg)) {
-                // уже работает: очередь не перепроверяем (её состояние видно в state), остальное — да
+            if (existing != null && existing.config().equals(effective)) {
+                // уже работает: очередь не перепроверяем (её состояние видно в state), остальное — да;
+                // desired и файл не трогаем — см. выше
                 addIfPresent(warnings, sharedQueue(cfg));
                 addIfPresent(warnings, stub);
                 return new Upsert(existing.status().withWarnings(warnings), false);
@@ -212,7 +241,7 @@ public class ResponderManager {
                             + STOP_TIMEOUT_MS / 1000 + " s; repeat the request in a few seconds", true);
                 }
             }
-            Responder r = start(cfg);
+            Responder r = start(effective);
             desired.put(name, cfg);
             persist();
             return new Upsert(r.status().withWarnings(warnings), existing == null);
@@ -279,12 +308,18 @@ public class ResponderManager {
         all.forEach(r -> r.awaitTermination(6_000));
     }
 
-    private static ResponderConfig prepare(ResponderConfig raw) {
+    /** Заданная конфигурация (WireMock сервиса не подставлен), проверенная в действующем виде. */
+    private ResponderConfig prepare(ResponderConfig raw) {
         ResponderConfig cfg = raw.normalized();
-        cfg.validate();
+        effective(cfg).validate();
         return cfg;
     }
 
+    private ResponderConfig effective(ResponderConfig cfg) {
+        return cfg.withDefaultWiremockUrl(defaultWiremockUrl);
+    }
+
+    /** cfg — действующая конфигурация: с адресом WireMock, который будет вызываться. */
     private Responder start(ResponderConfig cfg) {
         Responder r = new Responder(cfg, mqFactory);
         // поток сам убирает себя из реестра — и после DELETE, и если остановка затянулась
@@ -325,28 +360,34 @@ public class ResponderManager {
         return null;
     }
 
-    /**
-     * GET {wiremockUrl}/__admin/health не дольше двух секунд. Любой HTTP-ответ, хоть 404 у старого WireMock,
-     * значит, что адрес верный; предупреждение — только если не ответил никто.
-     */
+    /** Предупреждение для ответа PUT/POST, если WireMock не ответил; null — ответил. */
     static String checkWiremock(String wiremockUrl) {
+        String why = wiremockProblem(wiremockUrl);
+        if (why == null) return null;
+        return "WireMock at " + wiremockUrl + " did not answer (" + why + "). The responder is saved; requests "
+                + "wait in the queue (state STUB_UNAVAILABLE) until WireMock answers.";
+    }
+
+    /**
+     * GET {wiremockUrl}/__admin/health не дольше двух секунд: null — ответил, иначе почему нет. Любой
+     * HTTP-ответ, хоть 404 у старого WireMock или 401 у admin API под паролем, значит, что адрес верный.
+     * Той же проверкой сервис при старте смотрит WIREMOCK_URL.
+     */
+    public static String wiremockProblem(String wiremockUrl) {
         HttpRequest request = HttpRequest.newBuilder(URI.create(wiremockUrl + "/__admin/health"))
                 .timeout(STUB_CHECK_TIMEOUT).GET().build();
-        String why;
         try {
             STUB_CHECK.sendAsync(request, HttpResponse.BodyHandlers.discarding())
                     .get(STUB_CHECK_TIMEOUT.toMillis() + 500, TimeUnit.MILLISECONDS);
             return null;
         } catch (TimeoutException e) {
-            why = "no answer within " + STUB_CHECK_TIMEOUT.toSeconds() + " s";
+            return "no answer within " + STUB_CHECK_TIMEOUT.toSeconds() + " s";
         } catch (ExecutionException e) {
-            why = describeNetworkError(e.getCause());
+            return describeNetworkError(e.getCause());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return null;
         }
-        return "WireMock at " + wiremockUrl + " did not answer (" + why + "). The responder is saved; requests "
-                + "wait in the queue (state STUB_UNAVAILABLE) until WireMock answers.";
     }
 
     /** HttpClient заворачивает причину в ConnectException: сначала ищем конкретную, потом общую. */

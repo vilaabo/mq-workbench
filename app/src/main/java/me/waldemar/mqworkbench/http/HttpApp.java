@@ -87,7 +87,7 @@ public final class HttpApp {
                                 schema.withBearerAuth(ApiSecurity.SCHEME_NAME).withGlobalSecurity(ApiSecurity.SCHEME_NAME);
                             }
                         });
-                openApi.definitionProcessor = spec -> OpenApiDocs.process(spec, tokenRequired);
+                openApi.definitionProcessor = spec -> OpenApiDocs.process(spec, cfg, tokenRequired);
             }));
             config.registerPlugin(new SwaggerPlugin(swagger -> swagger
                     .withDocumentationPath("/openapi.json")

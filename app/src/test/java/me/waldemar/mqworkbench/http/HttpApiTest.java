@@ -41,10 +41,27 @@ class HttpApiTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     static Javalin start(String token) {
-        AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, token);
+        return start(token, null);
+    }
+
+    /** wiremockUrl — WIREMOCK_URL сервиса; null — без него. */
+    static Javalin start(String token, String wiremockUrl) {
+        AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, token,
+                AppConfig.DEFAULT_CONNECT_TIMEOUT_SECONDS, wiremockUrl);
         MqConnectionFactory factory = new MqConnectionFactory(cfg);
-        return new HttpApp(cfg, new MqService(factory), new QueueDirectory(factory), new ResponderManager(factory, null))
-                .javalin().start(0);
+        return new HttpApp(cfg, new MqService(factory), new QueueDirectory(factory),
+                new ResponderManager(factory, null, cfg.wiremockUrl())).javalin().start(0);
+    }
+
+    static JsonNode responderBodyExample(JsonNode spec, String method, String path) {
+        return spec.at("/paths/" + path.replace("/", "~1") + "/" + method
+                + "/requestBody/content/application~1json/example");
+    }
+
+    static List<String> required(JsonNode spec, String schema) {
+        List<String> names = new ArrayList<>();
+        spec.at("/components/schemas/" + schema + "/required").forEach(n -> names.add(n.asText()));
+        return names;
     }
 
     static HttpResponse<String> send(Javalin app, String method, String path, String body, String... headers)
@@ -345,6 +362,64 @@ class HttpApiTest {
         }
     }
 
+    /** Сервис запущен с WIREMOCK_URL: респондерам свой wiremockUrl не нужен. */
+    @Nested
+    @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+    class WithServiceWiremock {
+
+        // никто не слушает: проверка WireMock отвечает сразу, а не через две секунды
+        static final String WIREMOCK = "http://127.0.0.1:1";
+
+        Javalin app;
+
+        @BeforeAll
+        void start() {
+            app = HttpApiTest.start(null, WIREMOCK);
+        }
+
+        @AfterAll
+        void stop() {
+            app.stop();
+        }
+
+        @Test
+        void aResponderWithoutWiremockUrlCallsTheServiceOneAndPutOfTheGetOutputRestartsNothing() throws Exception {
+            String json = "application/json";
+            HttpResponse<String> created = send(app, "PUT", "/responders/stand", "{\"requestQueue\":\"APP.REQ\","
+                    + "\"replyQueue\":\"APP.REPLY\"}", "Content-Type", json);
+            assertEquals(201, created.statusCode(), created.body());
+            JsonNode status = JSON.readTree(created.body());
+            assertEquals(WIREMOCK, status.get("wiremockUrl").asText(), "the answer shows the address it calls");
+            assertTrue(status.get("warnings").toString().contains("WireMock at " + WIREMOCK + " did not answer"),
+                    status.get("warnings").toString());
+
+            String current = send(app, "GET", "/responders/stand", null).body();
+            assertEquals(WIREMOCK, JSON.readTree(current).get("wiremockUrl").asText());
+            HttpResponse<String> back = send(app, "PUT", "/responders/stand", current, "Content-Type", json);
+            assertEquals(200, back.statusCode(), back.body());
+            assertEquals(status.get("startedAt"), JSON.readTree(back.body()).get("startedAt"), "not restarted");
+            send(app, "DELETE", "/responders/stand", null);
+        }
+
+        @Test
+        void swaggerExamplesDoNotOverrideTheServiceWiremock() throws Exception {
+            JsonNode spec = spec(app);
+            assertEquals(List.of("requestQueue"), required(spec, "ResponderConfig"));
+            // «Try it out» отправляет пример как есть: с wiremockUrl он привязал бы респондер к адресу из примера
+            for (String[] op : new String[][]{{"put", "/responders/{name}"}, {"post", "/responders"}}) {
+                JsonNode example = responderBodyExample(spec, op[0], op[1]);
+                assertTrue(example.has("requestQueue") && !example.has("wiremockUrl"), op[0] + " " + op[1] + ": "
+                        + example);
+            }
+            JsonNode property = spec.at("/components/schemas/ResponderConfig/properties/wiremockUrl");
+            assertFalse(property.has("example"), property.toString());
+            assertTrue(property.path("description").asText().contains("WIREMOCK_URL `" + WIREMOCK + "`"),
+                    property.toString());
+            assertTrue(spec.at("/info/description").asText().contains("call WireMock at `" + WIREMOCK + "`"),
+                    spec.at("/info/description").asText());
+        }
+    }
+
     @Nested
     @TestInstance(TestInstance.Lifecycle.PER_CLASS)
     class WithoutToken {
@@ -633,6 +708,23 @@ class HttpApiTest {
         void crossSiteReadsAreNotBlocked() throws Exception {
             assertEquals(200, send(app, "GET", "/responders", null,
                     "Origin", "https://wiki.example", "Sec-Fetch-Site", "cross-site").statusCode());
+        }
+
+        @Test
+        void withoutServiceWiremockTheResponderNeedsItsOwn() throws Exception {
+            HttpResponse<String> r = send(app, "PUT", "/responders/no-wiremock", "{\"requestQueue\":\"Q\"}",
+                    "Content-Type", "application/json");
+            assertEquals(400, r.statusCode(), r.body());
+            assertEquals("Missing wiremockUrl: set it in the responder or start the service with WIREMOCK_URL "
+                    + "(--wiremock-url)", JSON.readTree(r.body()).get("details").asText());
+
+            JsonNode spec = spec(app);
+            assertEquals(List.of("requestQueue"), required(spec, "ResponderConfig"));
+            // адрес обязателен — пример показывает, что вписать
+            assertEquals("http://localhost:8888",
+                    responderBodyExample(spec, "put", "/responders/{name}").path("wiremockUrl").asText());
+            assertTrue(spec.at("/components/schemas/ResponderConfig/properties/wiremockUrl/description").asText()
+                    .contains("this instance runs without WIREMOCK_URL"));
         }
 
         @Test

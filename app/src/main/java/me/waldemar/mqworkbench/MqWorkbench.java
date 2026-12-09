@@ -53,7 +53,7 @@ public final class MqWorkbench {
         ResponderStore store = cfg.respondersFile() == null || cfg.respondersFile().isBlank()
                 ? null
                 : new ResponderStore(Path.of(cfg.respondersFile()));
-        ResponderManager responders = new ResponderManager(connections, store);
+        ResponderManager responders = new ResponderManager(connections, store, cfg.wiremockUrl());
         HttpApp http = new HttpApp(cfg, mq, new QueueDirectory(connections), responders);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -82,6 +82,7 @@ public final class MqWorkbench {
                     + "Set API_TOKEN on any shared host.");
         }
         checkQueueManager(mq, cfg);
+        if (cfg.wiremockUrl() != null) checkWiremock(cfg.wiremockUrl());
     }
 
     /**
@@ -100,6 +101,25 @@ public final class MqWorkbench {
                 log.warn("  the queue manager answered with an error: {}", e.toString());
             }
         }, "mq-startup-check");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * То же для WIREMOCK_URL: опечатка в адресе видна в логе сразу, а не в STUB_UNAVAILABLE у каждого
+     * респондера. Проверка та же, что при создании респондера: ответил хоть чем-то — адрес верный.
+     */
+    private static void checkWiremock(String url) {
+        Thread t = new Thread(() -> {
+            String problem = ResponderManager.wiremockProblem(url);
+            if (problem == null) {
+                log.info("  WireMock at {} (WIREMOCK_URL) answers; responders without their own wiremockUrl call it",
+                        url);
+            } else {
+                log.warn("  WireMock at {} (WIREMOCK_URL) did not answer ({}); responders without their own "
+                        + "wiremockUrl keep requests in the queue until it does", url, problem);
+            }
+        }, "wiremock-startup-check");
         t.setDaemon(true);
         t.start();
     }

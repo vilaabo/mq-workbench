@@ -47,10 +47,32 @@ class ResponderManagerTest {
     }
 
     private ResponderManager manager(Path file, ResponderManager.QueueProbe probe, ResponderManager.StubProbe stub) {
+        return manager(file, probe, stub, null);
+    }
+
+    private ResponderManager manager(Path file, ResponderManager.QueueProbe probe, ResponderManager.StubProbe stub,
+                                     String defaultWiremockUrl) {
         ResponderManager m = new ResponderManager(new MqConnectionFactory(MQ),
-                file == null ? null : new ResponderStore(file), probe, stub);
+                file == null ? null : new ResponderStore(file), probe, stub, defaultWiremockUrl);
         managers.add(m);
         return m;
+    }
+
+    /** Сервис, запущенный с WIREMOCK_URL. */
+    private ResponderManager managerWithDefault(Path file, String defaultWiremockUrl) {
+        return manager(file, queue -> {}, url -> null, defaultWiremockUrl);
+    }
+
+    /** Без wiremockUrl — респондер следует за WireMock сервиса. */
+    private static ResponderConfig withoutWiremock(String queue) {
+        return new ResponderConfig(null, queue, "REPLY.Q", null, null, null, null, null, null);
+    }
+
+    /** Вывод GET /responders/{name} как тело PUT. */
+    private static ResponderConfig asBody(ResponderStatus s) {
+        return new ResponderConfig(s.name(), s.requestQueue(), s.replyQueue(), s.wiremockUrl(), s.pathTemplate(),
+                s.operationProperty(), s.correlation(), s.wiremockTimeoutSeconds(), s.useRequestReplyToQueue(),
+                s.description(), s.owner());
     }
 
     private ResponderManager manager(Path file) {
@@ -171,6 +193,93 @@ class ResponderManagerTest {
         assertEquals(1, warnings.size());
         assertTrue(warnings.get(0).startsWith("WireMock at http://down:8080"), warnings.toString());
         assertEquals(warnings, m.put("payments", down).status().warnings(), "an unchanged PUT warns too");
+    }
+
+    @Test
+    void withoutItsOwnWiremockUrlAResponderCallsTheServiceWiremock() {
+        List<String> probed = new ArrayList<>();
+        ResponderManager m = manager(null, queue -> {}, url -> {
+            probed.add(url);
+            return null;
+        }, "http://stand-wiremock:8080");
+        assertEquals("http://stand-wiremock:8080",
+                m.put("orders", withoutWiremock("ORDERS.REQ")).status().wiremockUrl());
+        assertEquals("http://stand-wiremock:8080", m.status("orders").wiremockUrl(), "GET shows the address it calls");
+
+        ResponderConfig own = new ResponderConfig(null, "LOCAL.REQ", "R", "http://my-laptop:9999/", null, null, null,
+                null, null);
+        assertEquals("http://my-laptop:9999", m.put("local", own).status().wiremockUrl(), "its own address wins");
+        assertEquals(List.of("http://stand-wiremock:8080", "http://my-laptop:9999"), probed,
+                "the reachability check looks at the address that is called");
+    }
+
+    @Test
+    void withoutAnyWiremockTheErrorSaysWhereToSetIt() {
+        ResponderManager m = manager(null);
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> m.put("orders", withoutWiremock("ORDERS.REQ")));
+        assertEquals("Missing wiremockUrl: set it in the responder or start the service with WIREMOCK_URL "
+                + "(--wiremock-url)", e.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> m.put("blank", new ResponderConfig(null, "Q", "R", " ",
+                null, null, null, null, null)), "a blank wiremockUrl is no address either");
+        assertTrue(m.list().isEmpty());
+    }
+
+    @Test
+    void theFileKeepsNoWiremockUrlSoANewServiceWiremockApplies() throws Exception {
+        Path file = dir.resolve("responders.json");
+        ResponderManager first = managerWithDefault(file, "http://old-wiremock:8080");
+        first.put("orders", withoutWiremock("ORDERS.REQ"));
+        first.put("local", config(null, "LOCAL.REQ"));
+        JsonNode saved = read(file);
+        assertEquals("local", saved.get(0).get("name").asText());
+        assertEquals("http://wiremock:8080", saved.get(0).get("wiremockUrl").asText(), "an own address is kept");
+        assertEquals("orders", saved.get(1).get("name").asText());
+        assertFalse(saved.get(1).has("wiremockUrl"), "the service's address is never written: " + saved);
+        first.stopAll();
+
+        // WIREMOCK_URL поменяли и перезапустили сервис
+        ResponderManager second = managerWithDefault(file, "http://new-wiremock:8080");
+        second.startFromStore();
+        assertEquals("http://new-wiremock:8080", second.status("orders").wiremockUrl());
+        assertEquals("http://wiremock:8080", second.status("local").wiremockUrl());
+        second.put("payments", withoutWiremock("PAYMENTS.REQ"));
+        assertFalse(read(file).get(1).has("wiremockUrl"), "still not written after the next save");
+    }
+
+    @Test
+    void putOfTheGetOutputOrOfTheSameBodyWithoutWiremockUrlRestartsNothing() throws Exception {
+        Path file = dir.resolve("responders.json");
+        ResponderManager m = managerWithDefault(file, "http://stand-wiremock:8080");
+        ResponderStatus created = m.put("orders", withoutWiremock("ORDERS.REQ")).status();
+
+        // в выводе GET — действующий адрес; отправленный обратно, он ничего не меняет
+        ResponderManager.Upsert back = m.put("orders", asBody(m.status("orders")));
+        assertFalse(back.created());
+        assertEquals(created.startedAt(), back.status().startedAt(), "not restarted");
+        assertFalse(read(file).get(0).has("wiremockUrl"), "still follows WIREMOCK_URL");
+
+        assertEquals(created.startedAt(), m.put("orders", withoutWiremock("ORDERS.REQ")).status().startedAt(),
+                "the same body again: not restarted");
+
+        ResponderConfig other = new ResponderConfig(null, "ORDERS.REQ", "REPLY.Q", "http://other:8080", null, null,
+                null, null, null);
+        assertEquals("http://other:8080", m.put("orders", other).status().wiremockUrl(), "another address: replaced");
+        assertEquals("http://other:8080", read(file).get(0).get("wiremockUrl").asText());
+        assertEquals("http://stand-wiremock:8080", m.put("orders", withoutWiremock("ORDERS.REQ")).status()
+                .wiremockUrl(), "and back to the service's WireMock");
+        assertFalse(read(file).get(0).has("wiremockUrl"));
+    }
+
+    @Test
+    void anEntryWithoutWiremockUrlNeedsTheServiceWiremock() throws Exception {
+        Path file = Files.writeString(dir.resolve("responders.json"), """
+                [ {"name": "orders", "requestQueue": "Q"} ]
+                """);
+        ResponderManager m = managerWithDefault(file, "http://stand-wiremock:8080");
+        m.startFromStore();
+        assertEquals("http://stand-wiremock:8080", m.status("orders").wiremockUrl());
+        assertTrue(backups().isEmpty(), "a valid entry: no backup");
     }
 
     @Test
