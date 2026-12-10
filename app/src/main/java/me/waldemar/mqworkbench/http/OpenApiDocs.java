@@ -30,6 +30,7 @@ final class OpenApiDocs {
     static final Set<String> WITHOUT_MQ = Set.of("/health/live");
 
     private static final String ERROR_SCHEMA_REF = "#/components/schemas/ErrorResponse";
+    private static final String RESPONDER_CONFIG_REF = "#/components/schemas/ResponderConfig";
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -50,7 +51,8 @@ final class OpenApiDocs {
             {"responders", "A responder is a listener that stands in for an MQ integration: every message from "
                     + "`requestQueue` goes to WireMock as `POST {wiremockUrl}{pathTemplate}` — `{operation}` is the "
                     + "value of the `operationProperty` RFH2 property, `{queue}` the request queue — and the stub's "
-                    + "response becomes the correlated reply.\n\n"
+                    + "response becomes the correlated reply. Without its own `wiremockUrl` a responder calls the "
+                    + "service's WireMock (WIREMOCK_URL).\n\n"
                     + "**The stub receives** the message exactly as GET /queues/{queue}/messages/{messageId} "
                     + "returns it — the body (text in UTF-8, so body matchers work for any CCSID) and the `X-MQ-*` "
                     + "headers — plus `X-MQ-Operation` and `X-MQ-Queue`.\n\n"
@@ -215,7 +217,10 @@ final class OpenApiDocs {
         String base = "HTTP workbench for IBM MQ: manual queue work and WireMock-backed responders that stand in "
                 + "for MQ integrations.\n\n"
                 + "**This instance works with queue manager `" + cfg.qmgr() + "` at `" + cfg.host() + ":"
-                + cfg.port() + "`, channel `" + cfg.channel() + "`.**\n\n"
+                + cfg.port() + "`, channel `" + cfg.channel() + "`"
+                + (cfg.wiremockUrl() == null ? "" : "; responders without `wiremockUrl` call WireMock at `"
+                        + cfg.wiremockUrl() + "`")
+                + ".**\n\n"
                 + "Message body = HTTP body; MQMD and RFH2 metadata = `X-MQ-*` headers.\n\n";
         if (tokenRequired) {
             return base + "**Authentication:** every call except the health checks and this documentation needs "
@@ -229,7 +234,7 @@ final class OpenApiDocs {
     }
 
     /** DefinitionProcessor: получает сгенерированную спеку, возвращает итоговый JSON. */
-    static String process(ObjectNode spec, boolean tokenRequired) {
+    static String process(ObjectNode spec, AppConfig cfg, boolean tokenRequired) {
         ArrayNode tags = spec.putArray("tags");
         for (String[] tag : TAGS) {
             tags.addObject().put("name", tag[0]).put("description", tag[1]);
@@ -289,7 +294,33 @@ final class OpenApiDocs {
                 }
             }
         }
+        describeDefaultWiremock(spec, cfg.wiremockUrl());
         return spec.toPrettyString();
+    }
+
+    /**
+     * Описание и примеры wiremockUrl — под этот стенд. «Try it out» в Swagger UI отправляет пример тела как настоящее
+     * значение: на стенде с WIREMOCK_URL пример с wiremockUrl привязал бы каждый респондер, созданный из
+     * Swagger UI, к адресу из примера, — поэтому там в примерах его нет, и респондер следует за WIREMOCK_URL.
+     * Без WIREMOCK_URL адрес обязателен, и пример его показывает.
+     */
+    private static void describeDefaultWiremock(ObjectNode spec, String defaultWiremockUrl) {
+        if (spec.at("/components/schemas/ResponderConfig/properties/wiremockUrl") instanceof ObjectNode property) {
+            property.put("description", property.path("description").asText() + (defaultWiremockUrl == null
+                    ? ". Required here: this instance runs without WIREMOCK_URL"
+                    : ". This instance runs with WIREMOCK_URL `" + defaultWiremockUrl + "`"));
+            if (defaultWiremockUrl != null) property.remove("example");
+        }
+        if (defaultWiremockUrl == null) return;
+        for (JsonNode path : spec.path("paths")) {
+            for (JsonNode operation : path) {
+                JsonNode json = operation.at("/requestBody/content/application~1json");
+                if (RESPONDER_CONFIG_REF.equals(json.at("/schema/$ref").asText())
+                        && json.get("example") instanceof ObjectNode example) {
+                    example.remove("wiremockUrl");
+                }
+            }
+        }
     }
 
     private static void addRequestHeaders(ObjectNode operation, boolean rpc) {

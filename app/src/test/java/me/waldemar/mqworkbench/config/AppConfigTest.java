@@ -77,7 +77,7 @@ class AppConfigTest {
         for (String option : new String[]{"--host", "MQ_HOST", "--port", "MQ_PORT", "--channel", "MQ_CHANNEL",
                 "--qmgr", "MQ_QMGR", "--user", "MQ_USER", "--password", "MQ_PASSWORD", "--connect-timeout",
                 "MQ_CONNECT_TIMEOUT", "--api-port", "API_PORT", "--api-token", "API_TOKEN", "--responders",
-                "RESPONDERS_FILE"}) {
+                "RESPONDERS_FILE", "--wiremock-url", "WIREMOCK_URL"}) {
             assertTrue(usage.contains(option), option);
         }
     }
@@ -92,6 +92,26 @@ class AppConfigTest {
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> AppConfig.load(REQUIRED, Map.of("MQ_CONNECT_TIMEOUT", "0"), none));
         assertTrue(e.getMessage().contains("between 1 and 300"), e.getMessage());
+    }
+
+    @Test
+    void wiremockUrlIsOptionalTrimmedAndChecked() {
+        Path none = dir.resolve("missing.env");
+        assertNull(AppConfig.load(REQUIRED, Map.of(), none).wiremockUrl());
+        assertEquals("http://wiremock:8080", AppConfig.load(REQUIRED, Map.of("WIREMOCK_URL", " http://wiremock:8080/ "),
+                none).wiremockUrl(), "trailing slashes go: the stub path is appended to it");
+        String[] cli = {"--host=mq", "--port=1414", "--channel=CH", "--qmgr=QM1",
+                "--wiremock-url=https://wm.example/base"};
+        AppConfig fromCli = AppConfig.load(cli, Map.of("WIREMOCK_URL", "http://wiremock:8080"), none);
+        assertEquals("https://wm.example/base", fromCli.wiremockUrl(), "the command line wins");
+        assertTrue(fromCli.toString().contains("wiremockUrl=https://wm.example/base"), fromCli.toString());
+
+        for (String bad : new String[]{"wiremock:8080", "ftp://wiremock", "http://", "http://bad host:8080"}) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> AppConfig.load(REQUIRED, Map.of("WIREMOCK_URL", bad), none), bad);
+            assertEquals("--wiremock-url / WIREMOCK_URL must be a full http(s) URL with a host (for example "
+                    + "http://wiremock:8080), got: " + bad, e.getMessage());
+        }
     }
 
     @Test

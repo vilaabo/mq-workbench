@@ -26,7 +26,12 @@ public record AppConfig(
          * Сколько секунд ждать TCP-подключения к менеджеру очередей. Без этого недоступный адрес (файрвол
          * молча отбрасывает пакеты) держит вызов API больше двух минут — столько ждёт TCP самой ОС.
          */
-        int connectTimeoutSeconds
+        int connectTimeoutSeconds,
+        /**
+         * WireMock стенда (без слэша в конце): его вызывают респондеры без своего wiremockUrl; null — у каждого
+         * респондера свой.
+         */
+        String wiremockUrl
 ) {
 
     /** Справка для --help и для ошибки в настройках: все настройки, их переменные окружения и умолчания. */
@@ -46,6 +51,7 @@ public record AppConfig(
                   --api-port         API_PORT             HTTP port (default 8080)
                   --api-token        API_TOKEN            require "Authorization: Bearer <token>"; set it on shared hosts
                   --responders       RESPONDERS_FILE      JSON file that keeps responders across restarts
+                  --wiremock-url     WIREMOCK_URL         WireMock of the stand; responders without wiremockUrl call it
 
                 Every option can also come from its environment variable or from a .env file in the working
                 directory; the command line wins over the environment, the environment over .env.
@@ -62,6 +68,13 @@ public record AppConfig(
                 DEFAULT_CONNECT_TIMEOUT_SECONDS);
     }
 
+    /** Без WireMock стенда — у каждого респондера свой wiremockUrl (тесты и прежние вызовы). */
+    public AppConfig(String host, int port, String channel, String qmgr, String user, String password, int apiPort,
+                     String respondersFile, String apiToken, int connectTimeoutSeconds) {
+        this(host, port, channel, qmgr, user, password, apiPort, respondersFile, apiToken, connectTimeoutSeconds,
+                null);
+    }
+
     public static AppConfig load(String[] args) {
         return load(args, System.getenv(), Path.of(".env"));
     }
@@ -70,7 +83,7 @@ public record AppConfig(
     static AppConfig load(String[] args, Map<String, String> environment, Path dotenv) {
         CliArgs cli = new CliArgs(args);
         cli.rejectUnknown(Set.of("host", "port", "channel", "qmgr", "user", "password", "api-port",
-                "responders", "api-token", "connect-timeout"));
+                "responders", "api-token", "connect-timeout", "wiremock-url"));
         Map<String, String> env = new HashMap<>(environment);
         loadDotEnv(env, dotenv);
 
@@ -84,6 +97,7 @@ public record AppConfig(
         String respondersFile = pick(cli, "responders", env, "RESPONDERS_FILE");
         String apiToken = pick(cli, "api-token", env, "API_TOKEN");
         String connectTimeoutStr = pick(cli, "connect-timeout", env, "MQ_CONNECT_TIMEOUT");
+        String wiremockUrl = pick(cli, "wiremock-url", env, "WIREMOCK_URL");
 
         require(host, "--host / MQ_HOST");
         require(portStr, "--port / MQ_PORT");
@@ -101,7 +115,8 @@ public record AppConfig(
                 respondersFile,
                 apiToken == null ? null : apiToken.trim(),
                 connectTimeoutStr == null ? DEFAULT_CONNECT_TIMEOUT_SECONDS
-                        : parseInt(connectTimeoutStr, "--connect-timeout / MQ_CONNECT_TIMEOUT", 1, 300));
+                        : parseInt(connectTimeoutStr, "--connect-timeout / MQ_CONNECT_TIMEOUT", 1, 300),
+                wiremockUrl == null ? null : parseUrl(wiremockUrl, "--wiremock-url / WIREMOCK_URL"));
     }
 
     /** Секреты не должны попадать в логи, даже если кто-то залогирует конфиг целиком. */
@@ -110,7 +125,7 @@ public record AppConfig(
         return "AppConfig[host=" + host + ", port=" + port + ", channel=" + channel + ", qmgr=" + qmgr
                 + ", user=" + user + ", password=" + mask(password) + ", apiPort=" + apiPort
                 + ", respondersFile=" + respondersFile + ", apiToken=" + mask(apiToken)
-                + ", connectTimeoutSeconds=" + connectTimeoutSeconds + "]";
+                + ", connectTimeoutSeconds=" + connectTimeoutSeconds + ", wiremockUrl=" + wiremockUrl + "]";
     }
 
     private static String mask(String secret) {
@@ -154,6 +169,26 @@ public record AppConfig(
         if (value == null) {
             throw new IllegalArgumentException("Missing required setting: " + name);
         }
+    }
+
+    /**
+     * Та же проверка, что у wiremockUrl респондера: опечатка в адресе должна остановить старт, а не всплыть
+     * ошибкой каждого респондера. Слэши в конце убираются — к адресу дописывается путь стаба.
+     */
+    private static String parseUrl(String value, String name) {
+        String url = value.trim().replaceAll("/+$", "");
+        try {
+            java.net.URI uri = java.net.URI.create(url);
+            String scheme = uri.getScheme();
+            if (scheme != null && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                    && uri.getHost() != null) {
+                return url;
+            }
+        } catch (IllegalArgumentException e) {
+            // ниже — то же сообщение, что и для адреса без схемы или хоста
+        }
+        throw new IllegalArgumentException(name + " must be a full http(s) URL with a host "
+                + "(for example http://wiremock:8080), got: " + value);
     }
 
     private static int parseInt(String value, String name, int min, int max) {

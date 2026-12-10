@@ -34,7 +34,7 @@ jobs:
         run: |
           nohup java -jar app/build/libs/mq-workbench.jar --host=localhost --port=11414 \
             --channel=DEV.APP.SVRCONN --qmgr=QM1 --user=app --password=passw0rd --api-port=18080 \
-            > mqwb.log 2>&1 &
+            --wiremock-url=http://localhost:8888 > mqwb.log 2>&1 &
           for i in $(seq 1 90); do
             if curl -sf http://localhost:18080/health/ready > /dev/null; then echo "ready after $((i * 2)) s"; exit 0; fi
             sleep 2

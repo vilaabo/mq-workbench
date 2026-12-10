@@ -15,6 +15,9 @@ public record ResponderStatus(
         String name,
         String requestQueue,
         String replyQueue,
+
+        @OpenApiDescription("The WireMock this responder calls: its own wiremockUrl, or the service's "
+                + "WIREMOCK_URL when it has none")
         String wiremockUrl,
         String pathTemplate,
         String operationProperty,

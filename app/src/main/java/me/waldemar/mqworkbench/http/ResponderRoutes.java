@@ -51,6 +51,7 @@ class ResponderRoutes {
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .build();
 
+    /** На стенде с WIREMOCK_URL OpenApiDocs убирает из примеров wiremockUrl — см. describeDefaultWiremock. */
     private static final String CONFIG_EXAMPLE = "{\n"
             + "  \"requestQueue\": \"APP.REQUEST.Q\",\n"
             + "  \"replyQueue\": \"APP.REPLY.Q\",\n"
@@ -76,6 +77,9 @@ class ResponderRoutes {
                     + "a message it was processing returns to the queue.\n\n"
                     + "`name` in the body is optional and must match the URL if present; the output of "
                     + "GET /responders/{name} can be sent back as is.\n\n"
+                    + "`wiremockUrl` can be left out when the service runs with WIREMOCK_URL: the responder then "
+                    + "calls the service's WireMock, and GET shows that address. Sending it back unchanged keeps "
+                    + "the responder following WIREMOCK_URL.\n\n"
                     + "`requestQueue` is checked right away: a typo (404), a missing permission (403) or a queue "
                     + "that cannot be read (400) is rejected. If the queue manager is down, the responder starts "
                     + "anyway and connects when it is back.\n\n"

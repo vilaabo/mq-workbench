@@ -9,16 +9,23 @@ import me.waldemar.mqworkbench.mq.MqConnectionFactory;
 import me.waldemar.mqworkbench.mq.MqService;
 import me.waldemar.mqworkbench.mq.QueueDirectory;
 import me.waldemar.mqworkbench.responder.ResponderManager;
+import me.waldemar.mqworkbench.responder.ResponderStore;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.net.BindException;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -28,6 +35,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -41,10 +49,27 @@ class HttpApiTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     static Javalin start(String token) {
-        AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, token);
+        return start(token, null);
+    }
+
+    /** wiremockUrl — WIREMOCK_URL сервиса; null — без него. */
+    static Javalin start(String token, String wiremockUrl) {
+        AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, token,
+                AppConfig.DEFAULT_CONNECT_TIMEOUT_SECONDS, wiremockUrl);
         MqConnectionFactory factory = new MqConnectionFactory(cfg);
-        return new HttpApp(cfg, new MqService(factory), new QueueDirectory(factory), new ResponderManager(factory, null))
-                .javalin().start(0);
+        return new HttpApp(cfg, new MqService(factory), new QueueDirectory(factory),
+                new ResponderManager(factory, null, cfg.wiremockUrl())).javalin().start(0);
+    }
+
+    static JsonNode responderBodyExample(JsonNode spec, String method, String path) {
+        return spec.at("/paths/" + path.replace("/", "~1") + "/" + method
+                + "/requestBody/content/application~1json/example");
+    }
+
+    static List<String> required(JsonNode spec, String schema) {
+        List<String> names = new ArrayList<>();
+        spec.at("/components/schemas/" + schema + "/required").forEach(n -> names.add(n.asText()));
+        return names;
     }
 
     static HttpResponse<String> send(Javalin app, String method, String path, String body, String... headers)
@@ -64,6 +89,42 @@ class HttpApiTest {
         HttpResponse<String> r = send(app, "GET", "/openapi.json", null);
         assertEquals(200, r.statusCode(), r.body());
         return JSON.readTree(r.body());
+    }
+
+    @Test
+    void busyPortIsOneClearErrorAndNoResponderStarts(@TempDir Path dir) throws Exception {
+        // второй экземпляр на занятом порту: понятное сообщение вместо трассы Jetty, а респондеры из файла
+        // не запускаются — иначе они успели бы забрать сообщения у первого
+        Path file = Files.writeString(dir.resolve("responders.json"),
+                "[{\"name\": \"orders\", \"requestQueue\": \"ORDERS.REQ\", \"wiremockUrl\": \"http://wiremock:8080\"}]");
+        AppConfig cfg = new AppConfig("127.0.0.1", 1, "DEV.APP.SVRCONN", "QM1", null, null, 0, null, null);
+        MqConnectionFactory factory = new MqConnectionFactory(cfg);
+        ResponderManager responders = new ResponderManager(factory, new ResponderStore(file));
+        HttpApp http = new HttpApp(cfg, new MqService(factory), new QueueDirectory(factory), responders);
+        String before = Files.readString(file);
+        try (ServerSocket busy = new ServerSocket(0)) {
+            int port = busy.getLocalPort();
+            HttpApp.PortInUse e = assertThrows(HttpApp.PortInUse.class,
+                    () -> responders.startFromStore(() -> http.start(port)));
+            assertEquals("Cannot start: port " + port + " is already in use (another mq-workbench running?). "
+                    + "Stop it, or start with --api-port=<port> (API_PORT).", e.getMessage());
+            assertTrue(responders.list().isEmpty(), "no responder listens on its queue");
+            assertEquals(before, Files.readString(file), "the responders file is not touched");
+        } finally {
+            responders.stopAll();
+        }
+    }
+
+    @Test
+    void onlyAnAddressInUseCountsAsABusyPort() {
+        assertTrue(HttpApp.portInUse(new RuntimeException(new IOException("Failed to bind to 0.0.0.0/0.0.0.0:8080",
+                new BindException("Address already in use")))));
+        assertTrue(HttpApp.portInUse(new BindException("Address already in use: bind")), "Windows");
+        // Javalin и это называет «Port already in use» — но порт тут ни при чём
+        assertFalse(HttpApp.portInUse(new RuntimeException(new IOException("Failed to bind to /10.9.9.9:8080",
+                new BindException("Cannot assign requested address")))));
+        assertFalse(HttpApp.portInUse(new BindException("Permission denied")));
+        assertFalse(HttpApp.portInUse(new RuntimeException("Address already in use")), "only a BindException");
     }
 
     @Nested
@@ -342,6 +403,64 @@ class HttpApiTest {
                 String tag = op.at("/tags/0").asText();
                 assertTrue(tags.contains(tag), "operation " + op.get("operationId") + " has a declared tag");
             }));
+        }
+    }
+
+    /** Сервис запущен с WIREMOCK_URL: респондерам свой wiremockUrl не нужен. */
+    @Nested
+    @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+    class WithServiceWiremock {
+
+        // никто не слушает: проверка WireMock отвечает сразу, а не через две секунды
+        static final String WIREMOCK = "http://127.0.0.1:1";
+
+        Javalin app;
+
+        @BeforeAll
+        void start() {
+            app = HttpApiTest.start(null, WIREMOCK);
+        }
+
+        @AfterAll
+        void stop() {
+            app.stop();
+        }
+
+        @Test
+        void aResponderWithoutWiremockUrlCallsTheServiceOneAndPutOfTheGetOutputRestartsNothing() throws Exception {
+            String json = "application/json";
+            HttpResponse<String> created = send(app, "PUT", "/responders/stand", "{\"requestQueue\":\"APP.REQ\","
+                    + "\"replyQueue\":\"APP.REPLY\"}", "Content-Type", json);
+            assertEquals(201, created.statusCode(), created.body());
+            JsonNode status = JSON.readTree(created.body());
+            assertEquals(WIREMOCK, status.get("wiremockUrl").asText(), "the answer shows the address it calls");
+            assertTrue(status.get("warnings").toString().contains("WireMock at " + WIREMOCK + " did not answer"),
+                    status.get("warnings").toString());
+
+            String current = send(app, "GET", "/responders/stand", null).body();
+            assertEquals(WIREMOCK, JSON.readTree(current).get("wiremockUrl").asText());
+            HttpResponse<String> back = send(app, "PUT", "/responders/stand", current, "Content-Type", json);
+            assertEquals(200, back.statusCode(), back.body());
+            assertEquals(status.get("startedAt"), JSON.readTree(back.body()).get("startedAt"), "not restarted");
+            send(app, "DELETE", "/responders/stand", null);
+        }
+
+        @Test
+        void swaggerExamplesDoNotOverrideTheServiceWiremock() throws Exception {
+            JsonNode spec = spec(app);
+            assertEquals(List.of("requestQueue"), required(spec, "ResponderConfig"));
+            // «Try it out» отправляет пример как есть: с wiremockUrl он привязал бы респондер к адресу из примера
+            for (String[] op : new String[][]{{"put", "/responders/{name}"}, {"post", "/responders"}}) {
+                JsonNode example = responderBodyExample(spec, op[0], op[1]);
+                assertTrue(example.has("requestQueue") && !example.has("wiremockUrl"), op[0] + " " + op[1] + ": "
+                        + example);
+            }
+            JsonNode property = spec.at("/components/schemas/ResponderConfig/properties/wiremockUrl");
+            assertFalse(property.has("example"), property.toString());
+            assertTrue(property.path("description").asText().contains("WIREMOCK_URL `" + WIREMOCK + "`"),
+                    property.toString());
+            assertTrue(spec.at("/info/description").asText().contains("call WireMock at `" + WIREMOCK + "`"),
+                    spec.at("/info/description").asText());
         }
     }
 
@@ -633,6 +752,23 @@ class HttpApiTest {
         void crossSiteReadsAreNotBlocked() throws Exception {
             assertEquals(200, send(app, "GET", "/responders", null,
                     "Origin", "https://wiki.example", "Sec-Fetch-Site", "cross-site").statusCode());
+        }
+
+        @Test
+        void withoutServiceWiremockTheResponderNeedsItsOwn() throws Exception {
+            HttpResponse<String> r = send(app, "PUT", "/responders/no-wiremock", "{\"requestQueue\":\"Q\"}",
+                    "Content-Type", "application/json");
+            assertEquals(400, r.statusCode(), r.body());
+            assertEquals("Missing wiremockUrl: set it in the responder or start the service with WIREMOCK_URL "
+                    + "(--wiremock-url)", JSON.readTree(r.body()).get("details").asText());
+
+            JsonNode spec = spec(app);
+            assertEquals(List.of("requestQueue"), required(spec, "ResponderConfig"));
+            // адрес обязателен — пример показывает, что вписать
+            assertEquals("http://localhost:8888",
+                    responderBodyExample(spec, "put", "/responders/{name}").path("wiremockUrl").asText());
+            assertTrue(spec.at("/components/schemas/ResponderConfig/properties/wiremockUrl/description").asText()
+                    .contains("this instance runs without WIREMOCK_URL"));
         }
 
         @Test

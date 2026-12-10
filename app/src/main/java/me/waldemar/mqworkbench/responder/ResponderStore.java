@@ -23,6 +23,8 @@ import java.util.List;
 /**
  * Файл респондеров (--responders / RESPONDERS_FILE): JSON-массив конфигураций. Читается при старте
  * и перезаписывается после каждого изменения через API — на общем стенде респондеры переживают рестарт.
+ * Конфигурации хранятся такими, какими их задали: без wiremockUrl — значит «WireMock сервиса», и после
+ * смены WIREMOCK_URL и рестарта такие респондеры зовут новый адрес.
  *
  * Запись атомарная (временный файл + move): падение посреди записи не оставит полфайла. Если при старте
  * что-то из файла не принято, исходник сначала копируется в .bak — первая же запись не сотрёт чужую правку.
@@ -46,8 +48,26 @@ public final class ResponderStore {
         return file;
     }
 
-    /** Записи, которые удалось разобрать. Отсутствующий файл — пустой набор, а не ошибка. */
-    List<ResponderConfig> load() {
+    /**
+     * В файле есть респондеры без wiremockUrl, а сервис запущен без WIREMOCK_URL. Это не битые записи, а
+     * сервис запущен не так: пропусти их как битые — первая же запись через API стёрла бы их из файла.
+     * Поэтому сервис не стартует, а файл остаётся как был. Сообщение — готовая строка для лога.
+     */
+    public static final class MissingWiremockUrl extends IllegalStateException {
+        MissingWiremockUrl(Path file, List<String> names) {
+            super("Cannot start: " + file + " has responders without wiremockUrl (" + String.join(", ", names)
+                    + "). They call the service's WireMock, but the service started without WIREMOCK_URL. "
+                    + "Start it with WIREMOCK_URL=<url> (--wiremock-url), or add wiremockUrl to those entries. "
+                    + "The file is not changed.");
+        }
+    }
+
+    /**
+     * Записи, которые удалось разобрать, — как они записаны (wiremockUrl не подставляется). Запись без
+     * wiremockUrl годится, только если у сервиса есть WireMock (defaultWiremockUrl не null), иначе —
+     * {@link MissingWiremockUrl}. Отсутствующий файл — пустой набор, а не ошибка.
+     */
+    List<ResponderConfig> load(String defaultWiremockUrl) {
         if (!Files.exists(file)) {
             log.info("Responders file {} does not exist yet; it will be created on the first change", file);
             return List.of();
@@ -66,17 +86,24 @@ public final class ResponderStore {
             return List.of();
         }
         List<ResponderConfig> configs = new ArrayList<>();
+        List<String> needWiremock = new ArrayList<>();
         boolean rejected = false;
         for (JsonNode node : root) {
             try {
                 ResponderConfig cfg = json.treeToValue(node, ResponderConfig.class).normalized();
-                cfg.validate();
+                if (cfg.wiremockUrl() == null && defaultWiremockUrl == null) {
+                    needWiremock.add(cfg.name() == null ? "(no name)" : cfg.name());
+                    continue;
+                }
+                cfg.withDefaultWiremockUrl(defaultWiremockUrl).validate();
                 configs.add(cfg);
             } catch (Exception e) {
                 rejected = true;
                 log.error("Skipped a responder entry in {}: {}", file, e.getMessage());
             }
         }
+        // до backup и до любой записи: сервис не стартует, файл не тронут
+        if (!needWiremock.isEmpty()) throw new MissingWiremockUrl(file, needWiremock);
         if (rejected) backup();
         return configs;
     }
