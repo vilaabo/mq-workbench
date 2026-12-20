@@ -9,7 +9,7 @@ swagger-ui = "5.36.0"
 junit-jupiter = "6.1.3"
 shadow = "9.6.1"
 # транзитивные от клиента MQ: поднимаем до версий без известных уязвимостей (OSV)
-org-json = "20260814"
+org-json = "20261213"
 bouncycastle = "1.87"
 
 [libraries]
