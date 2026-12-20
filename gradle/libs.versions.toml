@@ -2,7 +2,7 @@
 ibm-mq = "9.4.5.1"
 javalin = "7.3.0"
 javalin-openapi = "7.3.0"
-jackson = "2.23.0"
+jackson = "2.23.1"
 slf4j = "2.0.20"
 # версия задаётся и в OpenApiDocs.SWAGGER_UI_VERSION — HttpApiTest проверяет, что страница её находит
 swagger-ui = "5.36.0"
